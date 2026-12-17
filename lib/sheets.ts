@@ -23,10 +23,31 @@ const TMP_SETTINGS_FILE = path.join(TMP_DATA_DIR, 'settings.json');
 const DELETED_PROJECTS_FILE = path.join(DATA_DIR, 'deleted-projects.json');
 const TMP_DELETED_PROJECTS_FILE = path.join(TMP_DATA_DIR, 'deleted-projects.json');
 
+const RECENT_ORDER_FILE = path.join(DATA_DIR, 'recent-order.json');
+const TMP_RECENT_ORDER_FILE = path.join(TMP_DATA_DIR, 'recent-order.json');
+
 const EXCEL_FILE_PATH = path.join(process.cwd(), 'project_catalog_data.xlsx');
 const CSV_FILE_PATH = path.join(process.cwd(), 'project_catalog_data.csv');
 
-interface FetchProjectsResult {
+// Old Google Form Responses Apps Script webhook ID that caused catalog writes to leak into the Form sheet
+const DEPRECATED_FORM_WEBHOOK_ID = 'AKfycbw7gLkL5NEhL2MxPW-4yLKjmQj0xX67ScEHi7SXL4s8H7NNPnCcNo8SBAvTlMSZR0wQyw';
+
+const EXCEL_HEADERS = [
+  'Title',
+  'Domain',
+  'Branch',
+  'Type',
+  'Price',
+  'Description',
+  'ImageURL',
+  'DemoVideoURL',
+  'Tags',
+  'Featured',
+];
+
+const EXCEL_MAX_CELL_CHARS = 32767;
+
+export interface FetchProjectsResult {
   projects: Project[];
   chronologicalProjects: Project[];
   isFallback: boolean;
@@ -36,33 +57,111 @@ interface FetchProjectsResult {
   totalCustom: number;
 }
 
+export interface ExcelSyncResult {
+  csvUpdated: boolean;
+  xlsxUpdated: boolean;
+  csvError?: string;
+  xlsxError?: string;
+}
+
+type ProjectOverrideEntry = Partial<Project> & {
+  originalTitle?: string;
+  originalId?: string;
+  knownTitles?: string[];
+};
+
 // In-memory runtime cache for serverless resiliency
 let cachedResult: FetchProjectsResult | null = null;
 let lastCacheTime = 0;
-const CACHE_TTL_MS = 60 * 1000; // 1 minute TTL, easily refreshed on demand
+const CACHE_TTL_MS = 60 * 1000;
 
-let memoryOverrides: Record<string, Partial<Project>> = {};
+let memoryOverrides: Record<string, ProjectOverrideEntry> = {};
 let memoryCustomProjects: Project[] | null = null;
 let memorySettings: Record<string, any> = {};
 let memoryDeletedProjects: Set<string> = new Set();
+let memoryRecentOrder: Record<string, number> = {};
+
+function getFileMtimeMs(filePath: string): number {
+  try {
+    if (fs.existsSync(filePath)) {
+      return fs.statSync(filePath).mtimeMs;
+    }
+  } catch (_) {}
+  return 0;
+}
+
+function readJsonSafe<T>(filePath: string): T | null {
+  try {
+    if (fs.existsSync(filePath)) {
+      const raw = fs.readFileSync(filePath, 'utf-8');
+      return JSON.parse(raw) as T;
+    }
+  } catch (_) {}
+  return null;
+}
+
+function writeStoreJson(localPath: string, tmpPath: string, data: unknown): void {
+  const serialized = JSON.stringify(data, null, 2);
+
+  try {
+    if (!fs.existsSync(TMP_DATA_DIR)) {
+      fs.mkdirSync(TMP_DATA_DIR, { recursive: true });
+    }
+    fs.writeFileSync(tmpPath, serialized, 'utf-8');
+  } catch (_) {}
+
+  try {
+    if (!fs.existsSync(DATA_DIR)) {
+      fs.mkdirSync(DATA_DIR, { recursive: true });
+    }
+    fs.writeFileSync(localPath, serialized, 'utf-8');
+  } catch (_) {}
+}
+
+export function isDeprecatedFormWebhookUrl(url?: string): boolean {
+  return Boolean(url && url.includes(DEPRECATED_FORM_WEBHOOK_ID));
+}
+
+/**
+ * Clean citation artifacts like [cite: 1] or [cite: 2]
+ */
+function cleanCitations(str: string): string {
+  if (!str) return '';
+  return str.replace(/\[cite:\s*\d+\]/gi, '').replace(/\s{2,}/g, ' ').trim();
+}
+
+/**
+ * Normalize project titles for consistent deduplication and matching across whitespace differences
+ */
+export function normalizeTitle(str: string): string {
+  return cleanCitations(str || '').replace(/\s+/g, ' ').trim().toLowerCase();
+}
+
+function parsePrice(value: unknown, fallback = 12000): number {
+  const cleaned = String(value ?? '').replace(/[^0-9.]/g, '');
+  if (!cleaned) return fallback;
+  const parsed = Math.round(parseFloat(cleaned));
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+}
 
 /**
  * Robust RFC-compliant CSV parser
  */
-function parseCSV(text: string): string[][] {
+export function parseCSV(text: string): string[][] {
+  const cleanText = (text || '').replace(/^\uFEFF/, '');
   const rows: string[][] = [];
   let currentRow: string[] = [];
   let currentVal = '';
   let insideQuotes = false;
 
-  for (let i = 0; i < text.length; i++) {
-    const char = text[i];
-    const nextChar = text[i + 1];
+  for (let i = 0; i < cleanText.length; i++) {
+    const char = cleanText[i];
+    const nextChar = cleanText[i + 1];
 
     if (char === '"') {
       if (insideQuotes && nextChar === '"') {
         currentVal += '"';
-        i++; // skip escaped quote
+        i++;
       } else {
         insideQuotes = !insideQuotes;
       }
@@ -95,99 +194,59 @@ function parseCSV(text: string): string[][] {
 }
 
 /**
- * Clean citation artifacts like [cite: 1] or [cite: 2]
- */
-function cleanCitations(str: string): string {
-  if (!str) return '';
-  return str.replace(/\[cite:\s*\d+\]/gi, '').replace(/\s{2,}/g, ' ').trim();
-}
-
-/**
  * Get saved project overrides (edits made to existing sheet/catalog titles)
- * Reads from in-memory cache, local data directory, and /tmp fallback for serverless.
  */
-export function getProjectOverrides(): Record<string, Partial<Project>> {
-  const result: Record<string, Partial<Project>> = { ...memoryOverrides };
+export function getProjectOverrides(): Record<string, ProjectOverrideEntry> {
+  const localMtime = getFileMtimeMs(OVERRIDES_FILE);
+  const tmpMtime = getFileMtimeMs(TMP_OVERRIDES_FILE);
 
-  // 1. Read from persistent local project-overrides.json if exists
-  try {
-    if (fs.existsSync(OVERRIDES_FILE)) {
-      const raw = fs.readFileSync(OVERRIDES_FILE, 'utf-8');
-      const parsed = JSON.parse(raw);
-      if (parsed && typeof parsed === 'object') {
-        Object.assign(result, parsed);
-      }
-    }
-  } catch (_) {}
+  const localData = readJsonSafe<Record<string, ProjectOverrideEntry>>(OVERRIDES_FILE);
+  const tmpData = readJsonSafe<Record<string, ProjectOverrideEntry>>(TMP_OVERRIDES_FILE);
 
-  // 2. Read from /tmp if exists (Vercel serverless writable storage)
-  try {
-    if (fs.existsSync(TMP_OVERRIDES_FILE)) {
-      const raw = fs.readFileSync(TMP_OVERRIDES_FILE, 'utf-8');
-      const parsed = JSON.parse(raw);
-      if (parsed && typeof parsed === 'object') {
-        Object.assign(result, parsed);
-      }
-    }
-  } catch (_) {}
+  const result: Record<string, ProjectOverrideEntry> = { ...memoryOverrides };
 
-  // Sync memory cache
-  Object.assign(memoryOverrides, result);
+  if (tmpMtime > localMtime && tmpData && typeof tmpData === 'object') {
+    if (localData && typeof localData === 'object') Object.assign(result, localData);
+    Object.assign(result, tmpData);
+  } else {
+    if (tmpData && typeof tmpData === 'object') Object.assign(result, tmpData);
+    if (localData && typeof localData === 'object') Object.assign(result, localData);
+  }
+
+  memoryOverrides = { ...result };
   return result;
 }
 
 /**
  * Save project overrides locally, in /tmp for Vercel, and in memory
  */
-export function saveProjectOverrides(overrides: Record<string, Partial<Project>>): void {
-  // Set memory state directly to overrides
+export function saveProjectOverrides(overrides: Record<string, ProjectOverrideEntry>): void {
   memoryOverrides = { ...overrides };
   cachedResult = null;
-
-  // Save to /tmp (always writable in Vercel / AWS Lambda)
-  try {
-    if (!fs.existsSync(TMP_DATA_DIR)) {
-      fs.mkdirSync(TMP_DATA_DIR, { recursive: true });
-    }
-    fs.writeFileSync(TMP_OVERRIDES_FILE, JSON.stringify(overrides, null, 2), 'utf-8');
-  } catch (_) {}
-
-  // Save to local project directory if writable
-  try {
-    if (!fs.existsSync(DATA_DIR)) {
-      fs.mkdirSync(DATA_DIR, { recursive: true });
-    }
-    fs.writeFileSync(OVERRIDES_FILE, JSON.stringify(overrides, null, 2), 'utf-8');
-  } catch (_) {}
+  writeStoreJson(OVERRIDES_FILE, TMP_OVERRIDES_FILE, overrides);
 }
 
 /**
- * Get set of deleted project keys (IDs and Titles)
+ * Get set of deleted project keys
  */
 export function getDeletedProjectKeys(): Set<string> {
+  const localMtime = getFileMtimeMs(DELETED_PROJECTS_FILE);
+  const tmpMtime = getFileMtimeMs(TMP_DELETED_PROJECTS_FILE);
+
+  const localArr = readJsonSafe<string[]>(DELETED_PROJECTS_FILE);
+  const tmpArr = readJsonSafe<string[]>(TMP_DELETED_PROJECTS_FILE);
+
   const result = new Set<string>(memoryDeletedProjects);
+  const preferredArr = tmpMtime > localMtime ? (tmpArr || localArr) : (localArr || tmpArr);
 
-  try {
-    if (fs.existsSync(DELETED_PROJECTS_FILE)) {
-      const raw = fs.readFileSync(DELETED_PROJECTS_FILE, 'utf-8');
-      const parsed = JSON.parse(raw);
-      if (Array.isArray(parsed)) {
-        parsed.forEach((k: string) => result.add(String(k).toLowerCase().trim()));
-      }
-    }
-  } catch (_) {}
+  if (Array.isArray(preferredArr)) {
+    preferredArr.forEach((k) => {
+      const normalized = String(k).toLowerCase().trim();
+      if (normalized) result.add(normalized);
+    });
+  }
 
-  try {
-    if (fs.existsSync(TMP_DELETED_PROJECTS_FILE)) {
-      const raw = fs.readFileSync(TMP_DELETED_PROJECTS_FILE, 'utf-8');
-      const parsed = JSON.parse(raw);
-      if (Array.isArray(parsed)) {
-        parsed.forEach((k: string) => result.add(String(k).toLowerCase().trim()));
-      }
-    }
-  } catch (_) {}
-
-  memoryDeletedProjects = result;
+  memoryDeletedProjects = new Set(result);
   return result;
 }
 
@@ -196,57 +255,31 @@ export function getDeletedProjectKeys(): Set<string> {
  */
 export function saveDeletedProjectKeys(deletedKeys: Set<string>): void {
   memoryDeletedProjects = new Set(deletedKeys);
-  const arr = Array.from(deletedKeys);
-
-  try {
-    if (!fs.existsSync(TMP_DATA_DIR)) {
-      fs.mkdirSync(TMP_DATA_DIR, { recursive: true });
-    }
-    fs.writeFileSync(TMP_DELETED_PROJECTS_FILE, JSON.stringify(arr, null, 2), 'utf-8');
-  } catch (_) {}
-
-  try {
-    if (!fs.existsSync(DATA_DIR)) {
-      fs.mkdirSync(DATA_DIR, { recursive: true });
-    }
-    fs.writeFileSync(DELETED_PROJECTS_FILE, JSON.stringify(arr, null, 2), 'utf-8');
-  } catch (_) {}
+  writeStoreJson(DELETED_PROJECTS_FILE, TMP_DELETED_PROJECTS_FILE, Array.from(deletedKeys));
 }
 
 /**
  * Get locally saved custom/uploaded projects
  */
 export function getCustomProjects(): Project[] {
-  if (memoryCustomProjects !== null && memoryCustomProjects.length > 0) {
+  if (memoryCustomProjects !== null) {
     return [...memoryCustomProjects];
   }
 
+  const localMtime = getFileMtimeMs(CUSTOM_PROJECTS_FILE);
+  const tmpMtime = getFileMtimeMs(TMP_CUSTOM_PROJECTS_FILE);
+
+  const localProjects = readJsonSafe<Project[]>(CUSTOM_PROJECTS_FILE);
+  const tmpProjects = readJsonSafe<Project[]>(TMP_CUSTOM_PROJECTS_FILE);
+
   let projects: Project[] = [];
-
-  try {
-    if (fs.existsSync(CUSTOM_PROJECTS_FILE)) {
-      const raw = fs.readFileSync(CUSTOM_PROJECTS_FILE, 'utf-8');
-      const parsed = JSON.parse(raw);
-      if (Array.isArray(parsed)) {
-        projects = parsed;
-      }
-    }
-  } catch (_) {}
-
-  try {
-    if (fs.existsSync(TMP_CUSTOM_PROJECTS_FILE)) {
-      const raw = fs.readFileSync(TMP_CUSTOM_PROJECTS_FILE, 'utf-8');
-      const parsed = JSON.parse(raw);
-      if (Array.isArray(parsed) && parsed.length > 0) {
-        const existingIds = new Set(projects.map((p) => p.id));
-        parsed.forEach((p: Project) => {
-          if (!existingIds.has(p.id)) {
-            projects.push(p);
-          }
-        });
-      }
-    }
-  } catch (_) {}
+  if (tmpMtime > localMtime && Array.isArray(tmpProjects)) {
+    projects = tmpProjects;
+  } else if (Array.isArray(localProjects)) {
+    projects = localProjects;
+  } else if (Array.isArray(tmpProjects)) {
+    projects = tmpProjects;
+  }
 
   memoryCustomProjects = [...projects];
   return projects;
@@ -258,24 +291,179 @@ export function getCustomProjects(): Project[] {
 export function saveCustomProjects(projects: Project[]): void {
   memoryCustomProjects = [...projects];
   cachedResult = null;
+  writeStoreJson(CUSTOM_PROJECTS_FILE, TMP_CUSTOM_PROJECTS_FILE, projects);
+}
 
-  try {
-    if (!fs.existsSync(TMP_DATA_DIR)) {
-      fs.mkdirSync(TMP_DATA_DIR, { recursive: true });
-    }
-    fs.writeFileSync(TMP_CUSTOM_PROJECTS_FILE, JSON.stringify(projects, null, 2), 'utf-8');
-  } catch (_) {}
+export function getRecentOrderMap(): Record<string, number> {
+  const localMtime = getFileMtimeMs(RECENT_ORDER_FILE);
+  const tmpMtime = getFileMtimeMs(TMP_RECENT_ORDER_FILE);
+  const localData = readJsonSafe<Record<string, number>>(RECENT_ORDER_FILE);
+  const tmpData = readJsonSafe<Record<string, number>>(TMP_RECENT_ORDER_FILE);
 
-  try {
-    if (!fs.existsSync(DATA_DIR)) {
-      fs.mkdirSync(DATA_DIR, { recursive: true });
+  const result: Record<string, number> = { ...memoryRecentOrder };
+  if (tmpMtime > localMtime && tmpData && typeof tmpData === 'object') {
+    if (localData && typeof localData === 'object') Object.assign(result, localData);
+    Object.assign(result, tmpData);
+  } else {
+    if (tmpData && typeof tmpData === 'object') Object.assign(result, tmpData);
+    if (localData && typeof localData === 'object') Object.assign(result, localData);
+  }
+
+  memoryRecentOrder = { ...result };
+  return result;
+}
+
+function recordRecentTitles(titles: string[]): number[] {
+  const map = getRecentOrderMap();
+  const currentMax = Object.values(map).reduce((m, v) => (typeof v === 'number' && v > m ? v : m), 0);
+  const baseScore = Math.max(Date.now(), currentMax + 1);
+  const scores: number[] = [];
+
+  titles.forEach((t, idx) => {
+    const score = baseScore + idx;
+    scores.push(score);
+    const norm = normalizeTitle(t);
+    if (norm) {
+      map[norm] = score;
     }
-    fs.writeFileSync(CUSTOM_PROJECTS_FILE, JSON.stringify(projects, null, 2), 'utf-8');
-  } catch (_) {}
+  });
+
+  // Keep map compact (most recent 250 entries)
+  const sortedEntries = Object.entries(map)
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 250);
+  const trimmed = Object.fromEntries(sortedEntries);
+  memoryRecentOrder = { ...trimmed };
+  writeStoreJson(RECENT_ORDER_FILE, TMP_RECENT_ORDER_FILE, trimmed);
+  return scores;
+}
+
+function mapRowsToProjects(
+  rows: string[][],
+  idPrefix: 'sheet' | 'local',
+  overrides: Record<string, ProjectOverrideEntry>
+): Project[] {
+  if (rows.length < 2) return [];
+
+  const headerRow = rows[0].map((h) => String(h || '').toLowerCase().trim());
+  const titleIdx = headerRow.findIndex((h) => h.includes('title'));
+  const domainIdx = headerRow.findIndex((h) => h.includes('domain'));
+  const branchIdx = headerRow.findIndex((h) => h.includes('branch'));
+  const typeIdx = headerRow.findIndex((h) => h.includes('type'));
+  const priceIdx = headerRow.findIndex((h) => h.includes('price') || h.includes('cost'));
+  const descIdx = headerRow.findIndex((h) => h.includes('desc'));
+  const imageIdx = headerRow.findIndex((h) => h.includes('image'));
+  const demoIdx = headerRow.findIndex((h) => h.includes('video') || h.includes('demo'));
+  const tagsIdx = headerRow.findIndex((h) => h.includes('tag'));
+  const featIdx = headerRow.findIndex((h) => h.includes('feat'));
+
+  return rows
+    .slice(1)
+    .map((row, idx): Project | null => {
+      const rawTitle = String(titleIdx >= 0 ? row[titleIdx] : row[0] || '');
+      const title = cleanCitations(rawTitle);
+      if (!title) return null;
+
+      const domain = String(domainIdx >= 0 ? row[domainIdx] : row[1] || 'Engineering');
+      const branch = String(branchIdx >= 0 ? row[branchIdx] : row[2] || 'General');
+      const typeStr = String(typeIdx >= 0 ? row[typeIdx] : row[3] || 'Prototype');
+      const priceStr = priceIdx >= 0 ? row[priceIdx] : row[4] || '0';
+      const rawDesc = String(descIdx >= 0 ? row[descIdx] : row[5] || '');
+      const imageUrlRaw = String(imageIdx >= 0 ? row[imageIdx] : row[6] || '');
+      const demoVideoUrlRaw = String(demoIdx >= 0 ? row[demoIdx] : row[7] || '');
+      const tagsStr = String(tagsIdx >= 0 ? row[tagsIdx] : row[8] || '');
+      const featuredStr = String(featIdx >= 0 ? row[featIdx] : row[9] || 'FALSE');
+
+      const description = cleanCitations(rawDesc) || 'No description provided.';
+      const cleanedPrice = parsePrice(priceStr, 12000);
+      const type: ProjectKind = typeStr.trim().toLowerCase() === 'product' ? 'Product' : 'Prototype';
+      const featured = featuredStr.trim().toUpperCase() === 'TRUE';
+
+      const tags = tagsStr
+        ? tagsStr
+            .split(',')
+            .map((t) => t.trim().replace(/^#/, ''))
+            .filter(Boolean)
+        : [];
+
+      const imageUrl =
+        imageUrlRaw && !imageUrlRaw.includes('ADD_IMAGE_LINK')
+          ? imageUrlRaw.trim()
+          : undefined;
+
+      const demoVideoUrl =
+        demoVideoUrlRaw && !demoVideoUrlRaw.includes('ADD_VIDEO_LINK')
+          ? demoVideoUrlRaw.trim()
+          : undefined;
+
+      const id = `${idPrefix}-${idx + 1}`;
+      const baseProject: Project = {
+        id,
+        title,
+        domain: domain.trim() || 'IoT',
+        branch: branch.trim() || 'ECE',
+        type,
+        price: cleanedPrice,
+        description,
+        imageUrl,
+        demoVideoUrl,
+        tags,
+        featured,
+        source: 'sheet',
+        orderIndex: idx + 1,
+      };
+
+      const normTitle = normalizeTitle(title);
+
+      // Prefer exact ID match (verified against knownTitles / originalTitle so sheet row shifts never hijack another row)
+      const idOverride = overrides[id] || overrides[id.toLowerCase()];
+      let matchedOverride: ProjectOverrideEntry | undefined;
+
+      const matchesKnownTitle = (ov: ProjectOverrideEntry) => {
+        if (Array.isArray(ov.knownTitles) && ov.knownTitles.length > 0) {
+          return ov.knownTitles.some((kt) => normalizeTitle(kt) === normTitle);
+        }
+        if (ov.originalTitle) {
+          return normalizeTitle(ov.originalTitle) === normTitle;
+        }
+        return true;
+      };
+
+      if (idOverride && matchesKnownTitle(idOverride)) {
+        matchedOverride = idOverride;
+      } else {
+        const titleOverride = overrides[normTitle] || overrides[title];
+        // Only fall back to title-keyed override when switching between sheet/local or if it isn't bound to a different sheet row ID
+        if (
+          titleOverride &&
+          (!titleOverride.originalId ||
+            titleOverride.originalId === id ||
+            idPrefix === 'local' ||
+            String(titleOverride.originalId).startsWith('local-'))
+        ) {
+          matchedOverride = titleOverride;
+        }
+      }
+
+      if (matchedOverride) {
+        const { originalTitle: _ot, originalId: _oi, knownTitles: _kt, ...cleanFields } = matchedOverride;
+        return {
+          ...baseProject,
+          ...cleanFields,
+          id,
+          source: 'sheet',
+          isEdited: true,
+          orderIndex: idx + 1,
+        };
+      }
+
+      return baseProject;
+    })
+    .filter((p): p is Project => p !== null);
 }
 
 /**
- * Fetch projects directly from user's live Google Sheet CSV URL
+ * Fetch projects directly from user's live Google Sheet CSV URL (with local CSV/XLSX fallback)
  */
 export async function getProjects(forceRefresh = false): Promise<FetchProjectsResult> {
   const now = Date.now();
@@ -290,7 +478,6 @@ export async function getProjects(forceRefresh = false): Promise<FetchProjectsRe
   let errorMessage: string | undefined;
 
   try {
-    // Fetch live Google Sheet public CSV
     const response = await fetch(GOOGLE_SHEET_CSV_URL, {
       cache: 'no-store',
       headers: {
@@ -310,176 +497,141 @@ export async function getProjects(forceRefresh = false): Promise<FetchProjectsRe
       throw new Error('Google Sheet is empty or lacks data rows');
     }
 
-    // Header index mapping
-    const headerRow = rows[0].map((h) => h.toLowerCase().trim());
-    const titleIdx = headerRow.findIndex((h) => h.includes('title'));
-    const domainIdx = headerRow.findIndex((h) => h.includes('domain'));
-    const branchIdx = headerRow.findIndex((h) => h.includes('branch'));
-    const typeIdx = headerRow.findIndex((h) => h.includes('type'));
-    const priceIdx = headerRow.findIndex((h) => h.includes('price') || h.includes('cost'));
-    const descIdx = headerRow.findIndex((h) => h.includes('desc'));
-    const demoIdx = headerRow.findIndex((h) => h.includes('video') || h.includes('demo'));
-    const tagsIdx = headerRow.findIndex((h) => h.includes('tag'));
-    const featIdx = headerRow.findIndex((h) => h.includes('feat'));
-
-    // Process data rows
-    sheetProjects = rows.slice(1).map((row, idx) => {
-      const rawTitle = titleIdx >= 0 ? row[titleIdx] : row[0] || '';
-      const domain = domainIdx >= 0 ? row[domainIdx] : row[1] || 'Engineering';
-      const branch = branchIdx >= 0 ? row[branchIdx] : row[2] || 'General';
-      const typeStr = typeIdx >= 0 ? row[typeIdx] : row[3] || 'Prototype';
-      const priceStr = priceIdx >= 0 ? row[priceIdx] : row[4] || '0';
-      const rawDesc = descIdx >= 0 ? row[descIdx] : row[5] || '';
-      const demoVideoUrlRaw = demoIdx >= 0 ? row[demoIdx] : row[7] || '';
-      const tagsStr = tagsIdx >= 0 ? row[tagsIdx] : row[8] || '';
-      const featuredStr = featIdx >= 0 ? row[featIdx] : row[9] || 'FALSE';
-
-      const title = cleanCitations(rawTitle) || `Project #${idx + 1}`;
-      const description = cleanCitations(rawDesc) || 'No description provided.';
-      const cleanedPrice = parseInt(String(priceStr).replace(/[^0-9]/g, ''), 10) || 12000;
-      const type: ProjectKind = typeStr.trim().toLowerCase() === 'product' ? 'Product' : 'Prototype';
-      const featured = String(featuredStr).trim().toUpperCase() === 'TRUE';
-
-      const tags = tagsStr
-        ? tagsStr
-            .split(',')
-            .map((t) => t.trim().replace(/^#/, ''))
-            .filter(Boolean)
-        : [];
-
-      const demoVideoUrl =
-        demoVideoUrlRaw && !demoVideoUrlRaw.includes('ADD_VIDEO_LINK')
-          ? demoVideoUrlRaw
-          : undefined;
-
-      const id = `sheet-${idx + 1}`;
-      const baseProject: Project = {
-        id,
-        title,
-        domain: domain.trim(),
-        branch: branch.trim(),
-        type,
-        price: cleanedPrice,
-        description,
-        demoVideoUrl,
-        tags,
-        featured,
-        source: 'sheet',
-        orderIndex: idx + 1, // Higher index means added later in Excel sheet
-      };
-
-      const override =
-        overrides[id] ||
-        overrides[title] ||
-        overrides[title.toLowerCase().trim()] ||
-        overrides[id.toLowerCase()];
-      if (override) {
-        return {
-          ...baseProject,
-          ...override,
-          id, // retain primary ID
-          source: 'sheet',
-          isEdited: true,
-          orderIndex: idx + 1,
-        };
-      }
-
-      return baseProject;
-    });
+    sheetProjects = mapRowsToProjects(rows, 'sheet', overrides);
   } catch (err: any) {
     console.error('Error fetching Google Sheet:', err.message || err);
     isFallback = true;
-    errorMessage = `Unable to fetch live Google Sheet: ${err.message}. Using backup dataset.`;
+    errorMessage = `Unable to fetch live Google Sheet: ${err.message}. Using unified local Excel dataset.`;
 
-    // Fallback: Read local project_catalog_data.csv if network fails
+    // Fallback 1: Read unified local Excel sheet (project_catalog_data.xlsx)
     try {
-      const fallbackPath = path.join(process.cwd(), 'project_catalog_data.csv');
-      if (fs.existsSync(fallbackPath)) {
-        const localCsv = fs.readFileSync(fallbackPath, 'utf-8');
-        const rows = parseCSV(localCsv);
-        sheetProjects = rows.slice(1).map((row, idx) => {
-          const id = `local-${idx + 1}`;
-          const title = cleanCitations(row[0]) || `Project #${idx + 1}`;
-          const baseProject: Project = {
-            id,
-            title,
-            domain: (row[1] || 'IoT').trim(),
-            branch: (row[2] || 'ECE').trim(),
-            type: (row[3]?.toLowerCase() === 'product' ? 'Product' : 'Prototype') as ProjectKind,
-            price: parseInt(String(row[4]).replace(/[^0-9]/g, ''), 10) || 10000,
-            description: cleanCitations(row[5]) || '',
-            demoVideoUrl: row[7] && !row[7].includes('ADD_VIDEO_LINK') ? row[7] : undefined,
-            tags: row[8] ? row[8].split(',').map((t) => t.trim()).filter(Boolean) : [],
-            featured: String(row[9]).toUpperCase() === 'TRUE',
-            source: 'sheet',
-            orderIndex: idx + 1,
-          };
-
-          const override =
-            overrides[id] ||
-            overrides[title] ||
-            overrides[title.toLowerCase().trim()] ||
-            overrides[id.toLowerCase()];
-          if (override) {
-            return {
-              ...baseProject,
-              ...override,
-              id,
-              source: 'sheet',
-              isEdited: true,
-              orderIndex: idx + 1,
-            };
+      if (fs.existsSync(EXCEL_FILE_PATH)) {
+        const wb = XLSX.readFile(EXCEL_FILE_PATH);
+        const firstSheetName = wb.SheetNames[0];
+        if (firstSheetName) {
+          const sheetRows = XLSX.utils.sheet_to_json<any[]>(wb.Sheets[firstSheetName], {
+            header: 1,
+            defval: '',
+          });
+          const normalizedRows = sheetRows.map((r) => r.map((cell) => String(cell ?? '')));
+          if (normalizedRows.length >= 2) {
+            sheetProjects = mapRowsToProjects(normalizedRows, 'local', overrides);
           }
-
-          return baseProject;
-        });
+        }
       }
-    } catch (fallbackErr) {
-      console.error('Failed to load fallback CSV:', fallbackErr);
+    } catch (xlsxErr) {
+      console.error('Failed to load fallback XLSX:', xlsxErr);
+    }
+
+    // Fallback 2: Read local project_catalog_data.csv if XLSX was unavailable or empty
+    if (sheetProjects.length === 0) {
+      try {
+        if (fs.existsSync(CSV_FILE_PATH)) {
+          const localCsv = fs.readFileSync(CSV_FILE_PATH, 'utf-8');
+          const rows = parseCSV(localCsv);
+          if (rows.length >= 2) {
+            sheetProjects = mapRowsToProjects(rows, 'local', overrides);
+          }
+        }
+      } catch (fallbackErr) {
+        console.error('Failed to load fallback CSV:', fallbackErr);
+      }
     }
   }
 
   // Filter out deleted projects
   const deletedKeys = getDeletedProjectKeys();
-  const isDeleted = (p: { id?: string; title?: string }) => {
+  const isDeleted = (p: { id?: string; title?: string; source?: string }) => {
     const idKey = (p.id || '').toLowerCase().trim();
-    const titleKey = (p.title || '').toLowerCase().trim();
-    return (idKey && deletedKeys.has(idKey)) || (titleKey && deletedKeys.has(titleKey));
+    const titleKey = normalizeTitle(p.title || '');
+    if (idKey && deletedKeys.has(idKey)) return true;
+    if (idKey && titleKey && deletedKeys.has(`row:${idKey}:${titleKey}`)) return true;
+    // Legacy title-only deletion key support for sheet rows
+    if (p.source !== 'custom' && titleKey && deletedKeys.has(titleKey)) return true;
+    return false;
   };
 
-  sheetProjects = sheetProjects.filter((sp) => !isDeleted(sp));
+  const recentOrderMap = getRecentOrderMap();
+  const LEGACY_CUTOFF_MS = 1790000000000;
 
-  // Deduplicate: If a custom project has the same title as a sheet project, avoid duplicate entries.
-  const sheetTitleMap = new Set<string>();
-  sheetProjects.forEach((sp) => sheetTitleMap.add(sp.title.toLowerCase().trim()));
+  sheetProjects = sheetProjects
+    .filter((sp) => !isDeleted(sp))
+    .map((sp) => {
+      const recentScore = recentOrderMap[normalizeTitle(sp.title)];
+      return recentScore ? { ...sp, orderIndex: recentScore } : sp;
+    });
 
-  const uniqueCustom = rawCustomProjects.filter(
-    (cp) => !sheetTitleMap.has(cp.title.toLowerCase().trim()) && !isDeleted(cp)
+  // Deduplicate custom projects against live sheet rows AND within custom list using normalized whitespace
+  const sheetTitleSet = new Set<string>();
+  sheetProjects.forEach((sp) => sheetTitleSet.add(normalizeTitle(sp.title)));
+
+  const seenCustomTitles = new Set<string>();
+  const seenCustomIds = new Set<string>();
+  const uniqueCustom: Project[] = [];
+
+  for (const cp of rawCustomProjects) {
+    const normTitle = normalizeTitle(cp.title);
+    if (!normTitle) continue;
+    if (isDeleted({ ...cp, source: 'custom' })) continue;
+    if (sheetTitleSet.has(normTitle)) continue;
+    if (seenCustomIds.has(cp.id) || seenCustomTitles.has(normTitle)) continue;
+
+    seenCustomIds.add(cp.id);
+    seenCustomTitles.add(normTitle);
+    uniqueCustom.push(cp);
+  }
+
+  // Apply ID-only overrides for custom projects and compute last-in-first orderIndex
+  const maxBaseSheetIndex = sheetProjects.reduce(
+    (max, sp) => (sp.orderIndex && sp.orderIndex < LEGACY_CUTOFF_MS ? Math.max(max, sp.orderIndex) : max),
+    sheetProjects.length || 1000
   );
 
-  // Format custom projects with overrides and chronological orderIndex
-  const maxSheetIndex = sheetProjects.length > 0 ? sheetProjects[sheetProjects.length - 1].orderIndex || sheetProjects.length : 1000;
   const customProjects = uniqueCustom.map((cp, cIdx) => {
-    const override =
-      overrides[cp.id] ||
-      overrides[cp.title] ||
-      overrides[cp.title.toLowerCase().trim()] ||
-      overrides[cp.id.toLowerCase()];
-    const projectWithOverride = override ? { ...cp, ...override, isEdited: true } : cp;
+    const idOverride = overrides[cp.id] || overrides[cp.id.toLowerCase()];
+    const cleanOverride = idOverride
+      ? (() => {
+          const { originalTitle: _ot, originalId: _oi, knownTitles: _kt, ...rest } = idOverride;
+          return rest;
+        })()
+      : null;
+
+    const projectWithOverride: Project = cleanOverride
+      ? { ...cp, ...cleanOverride, id: cp.id, source: 'custom', isEdited: true }
+      : { ...cp, source: 'custom' };
+
+    const normTitle = normalizeTitle(projectWithOverride.title);
+    const recentScore = recentOrderMap[normTitle];
+    const idMatch = cp.id.match(/^custom-(\d+)/);
+    const idTs = idMatch ? parseInt(idMatch[1], 10) : 0;
+
+    let computedOrder: number;
+    if (recentScore) {
+      computedOrder = recentScore;
+    } else if (cp.orderIndex && cp.orderIndex >= LEGACY_CUTOFF_MS) {
+      computedOrder = cp.orderIndex;
+    } else if (idTs >= LEGACY_CUTOFF_MS) {
+      computedOrder = idTs;
+    } else {
+      // Legacy Sept 2026 entries sit below newer live sheet additions and newly added titles
+      computedOrder = Math.max(1, maxBaseSheetIndex - 20 + (uniqueCustom.length - cIdx));
+    }
+
     return {
       ...projectWithOverride,
-      orderIndex: (cp.orderIndex || maxSheetIndex + 1000 + (uniqueCustom.length - cIdx)),
+      orderIndex: computedOrder,
     };
   });
 
-  // Natural chronological order for Excel/CSV storage:
-  // Original sheet rows in order (with any edits applied) + new custom projects appended at the BOTTOM
-  const chronologicalProjects = [...sheetProjects, ...customProjects];
+  // Single unified chronological order for Excel/CSV storage (oldest first, newest appended at the bottom)
+  const chronologicalProjects = [...sheetProjects, ...customProjects].sort(
+    (a, b) => (a.orderIndex || 0) - (b.orderIndex || 0)
+  );
 
-  // Combine with first preference given to recently added titles (from last in Excel sheet + custom)
-  // Reversing sheetProjects places the highest index (the bottom rows of Excel sheet) at the top
-  const reversedSheetProjects = [...sheetProjects].reverse();
-  const allProjects = [...customProjects, ...reversedSheetProjects];
+  // Dashboard display order: last-in-first (newly added titles always appear first)
+  const allProjects = [...customProjects, ...sheetProjects].sort(
+    (a, b) => (b.orderIndex || 0) - (a.orderIndex || 0)
+  );
 
   const result: FetchProjectsResult = {
     projects: allProjects,
@@ -497,72 +649,65 @@ export async function getProjects(forceRefresh = false): Promise<FetchProjectsRe
 }
 
 /**
- * Get configured Google Sheet Webhook URL
+ * Get configured Project Catalog Google Sheet Webhook URL
  */
 export function getGoogleSheetWebhookUrl(): string {
-  if (process.env.GOOGLE_SHEET_WEBHOOK_URL) {
-    return process.env.GOOGLE_SHEET_WEBHOOK_URL.trim();
+  const envUrl = process.env.GOOGLE_SHEET_WEBHOOK_URL?.trim();
+  if (envUrl && !isDeprecatedFormWebhookUrl(envUrl)) {
+    return envUrl;
   }
-  if (memorySettings.googleSheetWebhookUrl) {
-    return memorySettings.googleSheetWebhookUrl.trim();
+
+  if (memorySettings.googleSheetWebhookUrl && !isDeprecatedFormWebhookUrl(memorySettings.googleSheetWebhookUrl)) {
+    return String(memorySettings.googleSheetWebhookUrl).trim();
   }
-  try {
-    if (fs.existsSync(TMP_SETTINGS_FILE)) {
-      const raw = fs.readFileSync(TMP_SETTINGS_FILE, 'utf-8');
-      const data = JSON.parse(raw);
-      if (data.googleSheetWebhookUrl) return data.googleSheetWebhookUrl.trim();
-    }
-  } catch (_) {}
-  try {
-    if (fs.existsSync(SETTINGS_FILE)) {
-      const raw = fs.readFileSync(SETTINGS_FILE, 'utf-8');
-      const data = JSON.parse(raw);
-      return (data.googleSheetWebhookUrl || '').trim();
-    }
-  } catch (_) {}
-  return '';
+
+  const localData = readJsonSafe<{ googleSheetWebhookUrl?: string; lastUpdated?: string }>(SETTINGS_FILE);
+  const tmpData = readJsonSafe<{ googleSheetWebhookUrl?: string; lastUpdated?: string }>(TMP_SETTINGS_FILE);
+
+  const localUrl = localData?.googleSheetWebhookUrl?.trim() || '';
+  const tmpUrl = tmpData?.googleSheetWebhookUrl?.trim() || '';
+
+  const validLocalUrl = localUrl && !isDeprecatedFormWebhookUrl(localUrl) ? localUrl : '';
+  const validTmpUrl = tmpUrl && !isDeprecatedFormWebhookUrl(tmpUrl) ? tmpUrl : '';
+
+  if (validLocalUrl && validTmpUrl) {
+    const localTs = localData?.lastUpdated ? Date.parse(localData.lastUpdated) : 0;
+    const tmpTs = tmpData?.lastUpdated ? Date.parse(tmpData.lastUpdated) : 0;
+    return tmpTs > localTs ? validTmpUrl : validLocalUrl;
+  }
+
+  return validLocalUrl || validTmpUrl || '';
 }
 
 /**
- * Save Google Sheet Webhook URL
+ * Save Project Catalog Google Sheet Webhook URL
  */
 export function setGoogleSheetWebhookUrl(url: string): void {
   const trimmedUrl = url.trim();
-  memorySettings.googleSheetWebhookUrl = trimmedUrl;
-  memorySettings.lastUpdated = new Date().toISOString();
+  if (isDeprecatedFormWebhookUrl(trimmedUrl)) {
+    throw new Error(
+      'This webhook URL belongs to the Google Form Responses sheet and cannot be used for the Project Catalog.'
+    );
+  }
 
-  try {
-    if (!fs.existsSync(TMP_DATA_DIR)) {
-      fs.mkdirSync(TMP_DATA_DIR, { recursive: true });
-    }
-    fs.writeFileSync(TMP_SETTINGS_FILE, JSON.stringify(memorySettings, null, 2), 'utf-8');
-  } catch (_) {}
+  const existingLocal = readJsonSafe<Record<string, any>>(SETTINGS_FILE) || {};
+  const nextSettings = {
+    ...existingLocal,
+    googleSheetWebhookUrl: trimmedUrl,
+    lastUpdated: new Date().toISOString(),
+  };
 
-  try {
-    if (!fs.existsSync(DATA_DIR)) {
-      fs.mkdirSync(DATA_DIR, { recursive: true });
-    }
-    let data: any = {};
-    if (fs.existsSync(SETTINGS_FILE)) {
-      try {
-        data = JSON.parse(fs.readFileSync(SETTINGS_FILE, 'utf-8'));
-      } catch (_) {}
-    }
-    data.googleSheetWebhookUrl = trimmedUrl;
-    data.lastUpdated = new Date().toISOString();
-    fs.writeFileSync(SETTINGS_FILE, JSON.stringify(data, null, 2), 'utf-8');
-  } catch (_) {}
+  memorySettings = { ...nextSettings };
+  writeStoreJson(SETTINGS_FILE, TMP_SETTINGS_FILE, nextSettings);
 }
 
 /**
  * Export projects to CSV format matching the Google Sheet structure
  */
 export function projectsToCSV(projects: Project[]): string {
-  const headers = ['Title', 'Domain', 'Branch', 'Type', 'Price', 'Description', 'ImageURL', 'DemoVideoURL', 'Tags', 'Featured'];
-  
   const escapeCell = (val: string | number | boolean) => {
     const s = String(val ?? '');
-    if (s.includes(',') || s.includes('"') || s.includes('\n')) {
+    if (s.includes(',') || s.includes('"') || s.includes('\n') || s.includes('\r')) {
       return `"${s.replace(/"/g, '""')}"`;
     }
     return s;
@@ -575,13 +720,17 @@ export function projectsToCSV(projects: Project[]): string {
     escapeCell(p.type),
     escapeCell(p.price),
     escapeCell(p.description),
-    escapeCell('ADD_IMAGE_LINK'),
+    escapeCell(p.imageUrl || 'ADD_IMAGE_LINK'),
     escapeCell(p.demoVideoUrl || 'ADD_VIDEO_LINK'),
     escapeCell(p.tags.join(', ')),
     escapeCell(p.featured ? 'TRUE' : 'FALSE'),
   ]);
 
-  return [headers.join(','), ...rows.map((r) => r.join(','))].join('\n');
+  return [EXCEL_HEADERS.join(','), ...rows.map((r) => r.join(','))].join('\n');
+}
+
+function clampExcelCell(val: string): string {
+  return val.length > EXCEL_MAX_CELL_CHARS ? val.slice(0, EXCEL_MAX_CELL_CHARS) : val;
 }
 
 /**
@@ -589,19 +738,32 @@ export function projectsToCSV(projects: Project[]): string {
  */
 export function projectsToXLSXBuffer(projects: Project[]): Buffer {
   const excelRows = projects.map((p) => ({
-    Title: p.title,
-    Domain: p.domain,
-    Branch: p.branch,
-    Type: p.type,
-    Price: p.price,
-    Description: p.description,
-    ImageURL: 'ADD_IMAGE_LINK',
-    DemoVideoURL: p.demoVideoUrl || 'ADD_VIDEO_LINK',
-    Tags: p.tags.join(', '),
+    Title: clampExcelCell(p.title || ''),
+    Domain: clampExcelCell(p.domain || ''),
+    Branch: clampExcelCell(p.branch || ''),
+    Type: p.type || 'Prototype',
+    Price: Number.isFinite(p.price) ? p.price : 10000,
+    Description: clampExcelCell(p.description || ''),
+    ImageURL: clampExcelCell(p.imageUrl || 'ADD_IMAGE_LINK'),
+    DemoVideoURL: clampExcelCell(p.demoVideoUrl || 'ADD_VIDEO_LINK'),
+    Tags: clampExcelCell(Array.isArray(p.tags) ? p.tags.join(', ') : ''),
     Featured: p.featured ? 'TRUE' : 'FALSE',
   }));
 
-  const worksheet = XLSX.utils.json_to_sheet(excelRows);
+  const worksheet = XLSX.utils.json_to_sheet(excelRows, { header: EXCEL_HEADERS });
+  worksheet['!cols'] = [
+    { wch: 48 }, // Title
+    { wch: 22 }, // Domain
+    { wch: 18 }, // Branch
+    { wch: 12 }, // Type
+    { wch: 10 }, // Price
+    { wch: 60 }, // Description
+    { wch: 18 }, // ImageURL
+    { wch: 22 }, // DemoVideoURL
+    { wch: 28 }, // Tags
+    { wch: 10 }, // Featured
+  ];
+
   const workbook = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(workbook, worksheet, 'Projects');
   return XLSX.write(workbook, { type: 'buffer', bookType: 'xlsx' });
@@ -610,15 +772,20 @@ export function projectsToXLSXBuffer(projects: Project[]): Buffer {
 /**
  * Automatically updates both CSV and Microsoft Excel (.xlsx) files on disk
  */
-export function syncToExcelFiles(projects: Project[]): { csvUpdated: boolean; xlsxUpdated: boolean } {
+export function syncToExcelFiles(projects: Project[]): ExcelSyncResult {
   let csvUpdated = false;
   let xlsxUpdated = false;
+  let csvError: string | undefined;
+  let xlsxError: string | undefined;
 
   try {
     const csvContent = projectsToCSV(projects);
     fs.writeFileSync(CSV_FILE_PATH, csvContent, 'utf-8');
     csvUpdated = true;
-  } catch (err) {
+  } catch (err: any) {
+    csvError = err?.code === 'EBUSY'
+      ? 'project_catalog_data.csv is open in another program (close it and retry).'
+      : err?.message || 'Failed to update CSV file on disk';
     console.error('Failed to update CSV file on disk:', err);
   }
 
@@ -626,11 +793,34 @@ export function syncToExcelFiles(projects: Project[]): { csvUpdated: boolean; xl
     const buffer = projectsToXLSXBuffer(projects);
     fs.writeFileSync(EXCEL_FILE_PATH, buffer);
     xlsxUpdated = true;
-  } catch (err) {
+  } catch (err: any) {
+    xlsxError = err?.code === 'EBUSY'
+      ? 'project_catalog_data.xlsx is locked (close Microsoft Excel if it is open).'
+      : err?.message || 'Failed to update XLSX file on disk';
     console.error('Failed to update XLSX file on disk:', err);
   }
 
-  return { csvUpdated, xlsxUpdated };
+  return { csvUpdated, xlsxUpdated, csvError, xlsxError };
+}
+
+async function postWebhookPayload(webhookUrl: string, payload: unknown): Promise<{ ok: boolean; status: number; data: any }> {
+  const res = await fetch(webhookUrl, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+    redirect: 'follow',
+  });
+
+  let data: any = null;
+  try {
+    const text = await res.text();
+    if (text && text.trim().startsWith('{')) {
+      data = JSON.parse(text);
+    }
+  } catch (_) {}
+
+  const ok = res.ok && data?.status !== 'error';
+  return { ok, status: res.status, data };
 }
 
 /**
@@ -647,6 +837,10 @@ export async function pushToGoogleSheetWebhook(
     };
   }
 
+  if (projects.length === 0) {
+    return { success: true, message: 'No new projects to push to Google Sheet.' };
+  }
+
   try {
     const payload = projects.map((p) => ({
       title: p.title,
@@ -655,23 +849,20 @@ export async function pushToGoogleSheetWebhook(
       type: p.type,
       price: p.price,
       description: p.description,
-      imageUrl: 'ADD_IMAGE_LINK',
+      imageUrl: p.imageUrl || 'ADD_IMAGE_LINK',
       demoVideoUrl: p.demoVideoUrl || 'ADD_VIDEO_LINK',
       tags: p.tags,
       featured: p.featured,
     }));
 
-    const res = await fetch(webhookUrl, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    });
-
+    const res = await postWebhookPayload(webhookUrl, payload);
     if (res.ok) {
       return { success: true, message: `Successfully updated ${projects.length} project(s) in your live Google Sheet!` };
-    } else {
-      return { success: false, message: `Google Sheet Webhook returned status ${res.status}` };
     }
+    return {
+      success: false,
+      message: res.data?.message || `Google Sheet Webhook returned status ${res.status}`,
+    };
   } catch (err: any) {
     console.warn('Google Sheet Webhook sync note:', err.message);
     return { success: false, message: `Google Sheet push note: ${err.message}` };
@@ -705,27 +896,39 @@ export async function updateGoogleSheetWebhook(
         type: project.type,
         price: project.price,
         description: project.description,
-        imageUrl: 'ADD_IMAGE_LINK',
+        imageUrl: project.imageUrl || 'ADD_IMAGE_LINK',
         demoVideoUrl: project.demoVideoUrl || 'ADD_VIDEO_LINK',
         tags: project.tags,
         featured: project.featured,
       },
     };
 
-    const res = await fetch(webhookUrl, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    });
-
+    const res = await postWebhookPayload(webhookUrl, payload);
     if (res.ok) {
-      return { success: true, message: `Successfully synced edits to live Google Sheet!` };
-    } else {
-      return { success: false, message: `Google Sheet Webhook returned status ${res.status}` };
+      return { success: true, message: 'Successfully synced edits to live Google Sheet!' };
     }
+    return {
+      success: false,
+      message: res.data?.message || `Google Sheet Webhook returned status ${res.status}`,
+    };
   } catch (err: any) {
     console.warn('Google Sheet Webhook sync note:', err.message);
     return { success: false, message: `Google Sheet push note: ${err.message}` };
+  }
+}
+
+function clearDeletedTitlesForNewProjects(titles: string[]): void {
+  const deletedKeys = getDeletedProjectKeys();
+  let changed = false;
+  for (const title of titles) {
+    const norm = normalizeTitle(title);
+    if (norm && deletedKeys.has(norm)) {
+      deletedKeys.delete(norm);
+      changed = true;
+    }
+  }
+  if (changed) {
+    saveDeletedProjectKeys(deletedKeys);
   }
 }
 
@@ -735,82 +938,92 @@ export async function updateGoogleSheetWebhook(
 export async function addProject(newProject: Omit<Project, 'id' | 'source'>): Promise<{
   project: Project;
   excelUpdated: boolean;
+  csvUpdated: boolean;
+  xlsxUpdated: boolean;
+  excelWarning?: string;
   sheetSynced: boolean;
   sheetMessage?: string;
 }> {
   const customProjects = getCustomProjects();
+  const [orderScore] = recordRecentTitles([newProject.title]);
+
   const id = `custom-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
   const createdProject: Project = {
     ...newProject,
     id,
     source: 'custom',
+    orderIndex: orderScore,
   };
+
+  clearDeletedTitlesForNewProjects([createdProject.title]);
 
   customProjects.unshift(createdProject);
   saveCustomProjects(customProjects);
-
-  // Invalidate cache
   cachedResult = null;
 
-  // 1. Automatically update local Excel files (.xlsx & .csv)
-  let csvUpdated = false;
-  let xlsxUpdated = false;
+  let syncRes: ExcelSyncResult = { csvUpdated: false, xlsxUpdated: false };
   try {
     const fullData = await getProjects(true);
-    const syncRes = syncToExcelFiles(fullData.chronologicalProjects || fullData.projects);
-    csvUpdated = syncRes.csvUpdated;
-    xlsxUpdated = syncRes.xlsxUpdated;
+    syncRes = syncToExcelFiles(fullData.chronologicalProjects || fullData.projects);
   } catch (_) {}
 
-  // 2. Automatically push to live Google Sheet if webhook is configured
   const webhookResult = await pushToGoogleSheetWebhook([newProject]);
 
   return {
     project: createdProject,
-    excelUpdated: csvUpdated || xlsxUpdated,
+    excelUpdated: syncRes.csvUpdated || syncRes.xlsxUpdated,
+    csvUpdated: syncRes.csvUpdated,
+    xlsxUpdated: syncRes.xlsxUpdated,
+    excelWarning: syncRes.xlsxError || syncRes.csvError,
     sheetSynced: webhookResult.success,
     sheetMessage: webhookResult.message,
   };
 }
 
 /**
- * Add batch projects (e.g. from CSV upload) & automatically update Excel sheet (.xlsx/.csv) and Google Sheet
+ * Add batch projects (e.g. from CSV/XLSX upload) & automatically update Excel sheet (.xlsx/.csv) and Google Sheet
  */
 export async function addProjectsBatch(newProjects: Array<Omit<Project, 'id' | 'source'>>): Promise<{
   added: Project[];
   excelUpdated: boolean;
+  csvUpdated: boolean;
+  xlsxUpdated: boolean;
+  excelWarning?: string;
   sheetSynced: boolean;
   sheetMessage?: string;
 }> {
   const customProjects = getCustomProjects();
-  const created = newProjects.map((p, index) => ({
+  const scores = recordRecentTitles(newProjects.map((p) => p.title));
+  const baseTs = Date.now();
+
+  const created: Project[] = newProjects.map((p, index) => ({
     ...p,
-    id: `custom-${Date.now()}-${index}-${Math.random().toString(36).substring(2, 6)}`,
+    id: `custom-${baseTs}-${index}-${Math.random().toString(36).substring(2, 6)}`,
     source: 'custom' as const,
+    orderIndex: scores[index] || baseTs + index,
   }));
 
-  const updated = [...created, ...customProjects];
-  saveCustomProjects(updated);
+  clearDeletedTitlesForNewProjects(created.map((p) => p.title));
 
-  // Invalidate cache
+  // Store newest-first in customProjects, while chronological order uses orderIndex ascending
+  const updated = [...[...created].reverse(), ...customProjects];
+  saveCustomProjects(updated);
   cachedResult = null;
 
-  // 1. Automatically update local Excel files (.xlsx & .csv)
-  let csvUpdated = false;
-  let xlsxUpdated = false;
+  let syncRes: ExcelSyncResult = { csvUpdated: false, xlsxUpdated: false };
   try {
     const fullData = await getProjects(true);
-    const syncRes = syncToExcelFiles(fullData.projects);
-    csvUpdated = syncRes.csvUpdated;
-    xlsxUpdated = syncRes.xlsxUpdated;
+    syncRes = syncToExcelFiles(fullData.chronologicalProjects || fullData.projects);
   } catch (_) {}
 
-  // 2. Automatically push to live Google Sheet if webhook is configured
   const webhookResult = await pushToGoogleSheetWebhook(newProjects);
 
   return {
     added: created,
-    excelUpdated: csvUpdated || xlsxUpdated,
+    excelUpdated: syncRes.csvUpdated || syncRes.xlsxUpdated,
+    csvUpdated: syncRes.csvUpdated,
+    xlsxUpdated: syncRes.xlsxUpdated,
+    excelWarning: syncRes.xlsxError || syncRes.csvError,
     sheetSynced: webhookResult.success,
     sheetMessage: webhookResult.message,
   };
@@ -824,6 +1037,9 @@ export async function updateProject(
 ): Promise<{
   project: Project;
   excelUpdated: boolean;
+  csvUpdated: boolean;
+  xlsxUpdated: boolean;
+  excelWarning?: string;
   sheetSynced: boolean;
   sheetMessage?: string;
 }> {
@@ -832,69 +1048,100 @@ export async function updateProject(
     throw new Error('Project ID is required to update.');
   }
 
-  // 1. Retrieve current project from catalog if available
   const currentResult = await getProjects(false);
   const existing = currentResult.projects.find((p) => p.id === id);
-  const origTitle = updatedData.originalTitle || existing?.title;
-  const isCustom = id.startsWith('custom-');
+  const origTitle = updatedData.originalTitle || existing?.title || '';
+  const isCustom = id.startsWith('custom-') || existing?.source === 'custom';
 
-  // 2. Form definitive merged project - guarantee user's edits are NOT overwritten
+  const { originalTitle: _dropOrig, ...cleanUpdate } = updatedData;
+
   const mergedProject: Project = {
     ...(existing || {}),
-    ...updatedData,
+    ...cleanUpdate,
     id,
-    source: existing?.source || (isCustom ? 'custom' : 'sheet'),
+    source: isCustom ? 'custom' : 'sheet',
     isEdited: true,
   } as Project;
 
-  // 3. If custom project, update custom projects list
+  const overrides = getProjectOverrides();
+
   if (isCustom) {
+    // Update directly inside custom projects list
     const customProjects = getCustomProjects();
     const index = customProjects.findIndex((p) => p.id === id);
     if (index !== -1) {
-      customProjects[index] = { ...customProjects[index], ...mergedProject };
+      customProjects[index] = { ...customProjects[index], ...mergedProject, id, source: 'custom' };
     } else {
-      customProjects.unshift(mergedProject);
+      customProjects.unshift({ ...mergedProject, id, source: 'custom' });
     }
     saveCustomProjects(customProjects);
+
+    // Clean any legacy title-keyed entries for this custom project, and store only under ID for /tmp safety
+    for (const key of Object.keys(overrides)) {
+      if (overrides[key]?.id === id && key !== id) {
+        delete overrides[key];
+      }
+    }
+    overrides[id] = { ...mergedProject, originalId: id };
+    saveProjectOverrides(overrides);
+  } else {
+    // For Google Sheet rows: track all known titles (initial sheet title + subsequent edited titles)
+    // so editing the same sheet project multiple times still matches whether or not the live sheet updated.
+    const prevEntry = overrides[id] || overrides[id.toLowerCase()];
+    const knownTitles = Array.from(
+      new Set(
+        [
+          ...(prevEntry?.knownTitles || []),
+          prevEntry?.originalTitle || '',
+          origTitle,
+          mergedProject.title,
+        ]
+          .map((t) => normalizeTitle(t))
+          .filter(Boolean)
+      )
+    );
+
+    const entry: ProjectOverrideEntry = {
+      ...mergedProject,
+      originalId: id,
+      originalTitle: prevEntry?.originalTitle || origTitle,
+      knownTitles,
+    };
+
+    // Remove previous override keys bound to this ID, then re-bind cleanly to ID and all knownTitles
+    for (const key of Object.keys(overrides)) {
+      if (overrides[key]?.originalId === id && key !== id) {
+        delete overrides[key];
+      }
+    }
+
+    overrides[id] = entry;
+    knownTitles.forEach((kt) => {
+      if (kt !== normalizeTitle(mergedProject.title)) {
+        overrides[kt] = entry;
+      }
+    });
+    saveProjectOverrides(overrides);
   }
 
-  // 4. Update overrides keyed by ID, original title, and new title
-  const overrides = getProjectOverrides();
-  overrides[id] = { ...mergedProject };
-  overrides[id.toLowerCase()] = { ...mergedProject };
-
-  if (origTitle) {
-    overrides[origTitle] = { ...mergedProject };
-    overrides[origTitle.toLowerCase().trim()] = { ...mergedProject };
-  }
-  if (mergedProject.title) {
-    overrides[mergedProject.title] = { ...mergedProject };
-    overrides[mergedProject.title.toLowerCase().trim()] = { ...mergedProject };
-  }
-  saveProjectOverrides(overrides);
-
-  // 5. Invalidate cached catalog
   cachedResult = null;
 
-  // 6. Sync updated catalog to project_catalog_data.xlsx and project_catalog_data.csv on disk if writable
-  let csvUpdated = false;
-  let xlsxUpdated = false;
+  let syncRes: ExcelSyncResult = { csvUpdated: false, xlsxUpdated: false };
   try {
     const fullData = await getProjects(true);
-    const syncRes = syncToExcelFiles(fullData.chronologicalProjects || fullData.projects);
-    csvUpdated = syncRes.csvUpdated;
-    xlsxUpdated = syncRes.xlsxUpdated;
+    syncRes = syncToExcelFiles(fullData.chronologicalProjects || fullData.projects);
   } catch (err) {
     console.warn('Excel files sync error:', err);
   }
 
-  // 7. Push update directly to Google Sheet Webhook if configured
   const webhookResult = await updateGoogleSheetWebhook(mergedProject, origTitle);
 
   return {
     project: mergedProject,
-    excelUpdated: csvUpdated || xlsxUpdated,
+    excelUpdated: syncRes.csvUpdated || syncRes.xlsxUpdated,
+    csvUpdated: syncRes.csvUpdated,
+    xlsxUpdated: syncRes.xlsxUpdated,
+    excelWarning: syncRes.xlsxError || syncRes.csvError,
     sheetSynced: webhookResult.success,
     sheetMessage: webhookResult.message,
   };
@@ -906,25 +1153,26 @@ export async function updateProject(
 export async function resetProjectOverride(
   id: string,
   title?: string
-): Promise<{ success: boolean; excelUpdated: boolean }> {
+): Promise<{ success: boolean; excelUpdated: boolean; csvUpdated: boolean; xlsxUpdated: boolean }> {
   const overrides = getProjectOverrides();
   let deleted = false;
 
   const normalizedId = id.trim().toLowerCase();
-  const normalizedTitle = title?.trim().toLowerCase();
+  const normalizedTitle = title ? normalizeTitle(title) : '';
 
   for (const key of Object.keys(overrides)) {
     const ov = overrides[key];
     const keyLower = key.toLowerCase().trim();
     const matchesId =
       keyLower === normalizedId ||
-      (ov?.id && ov.id.toLowerCase().trim() === normalizedId);
+      (ov?.id && ov.id.toLowerCase().trim() === normalizedId) ||
+      (ov?.originalId && ov.originalId.toLowerCase().trim() === normalizedId);
+
     const matchesTitle =
+      !id.startsWith('custom-') &&
       normalizedTitle &&
       (keyLower === normalizedTitle ||
-        (ov?.title && ov.title.toLowerCase().trim() === normalizedTitle) ||
-        ((ov as any)?.originalTitle &&
-          (ov as any).originalTitle.toLowerCase().trim() === normalizedTitle));
+        (ov?.originalTitle && normalizeTitle(ov.originalTitle) === normalizedTitle));
 
     if (matchesId || matchesTitle) {
       delete overrides[key];
@@ -936,18 +1184,20 @@ export async function resetProjectOverride(
   if (deleted) {
     saveProjectOverrides(overrides);
     cachedResult = null;
-    let csvUpdated = false;
-    let xlsxUpdated = false;
+    let syncRes: ExcelSyncResult = { csvUpdated: false, xlsxUpdated: false };
     try {
       const fullData = await getProjects(true);
-      const syncRes = syncToExcelFiles(fullData.chronologicalProjects || fullData.projects);
-      csvUpdated = syncRes.csvUpdated;
-      xlsxUpdated = syncRes.xlsxUpdated;
+      syncRes = syncToExcelFiles(fullData.chronologicalProjects || fullData.projects);
     } catch (_) {}
-    return { success: true, excelUpdated: csvUpdated || xlsxUpdated };
+    return {
+      success: true,
+      excelUpdated: syncRes.csvUpdated || syncRes.xlsxUpdated,
+      csvUpdated: syncRes.csvUpdated,
+      xlsxUpdated: syncRes.xlsxUpdated,
+    };
   }
 
-  return { success: false, excelUpdated: false };
+  return { success: false, excelUpdated: false, csvUpdated: false, xlsxUpdated: false };
 }
 
 /**
@@ -956,14 +1206,24 @@ export async function resetProjectOverride(
 export async function deleteProject(
   id: string,
   title?: string
-): Promise<{ success: boolean; excelUpdated: boolean; message?: string }> {
+): Promise<{
+  success: boolean;
+  excelUpdated: boolean;
+  csvUpdated: boolean;
+  xlsxUpdated: boolean;
+  excelWarning?: string;
+  message?: string;
+}> {
   const normalizedId = id.trim().toLowerCase();
-  const normalizedTitle = title ? title.trim().toLowerCase() : '';
+  const normalizedTitle = title ? normalizeTitle(title) : '';
+  const isCustom = normalizedId.startsWith('custom-');
 
-  // 1. Add to persistent deleted keys
+  // 1. Add ID (and row-scoped title for sheet rows) to persistent deleted keys
   const deletedKeys = getDeletedProjectKeys();
   if (normalizedId) deletedKeys.add(normalizedId);
-  if (normalizedTitle) deletedKeys.add(normalizedTitle);
+  if (!isCustom && normalizedId && normalizedTitle) {
+    deletedKeys.add(`row:${normalizedId}:${normalizedTitle}`);
+  }
   saveDeletedProjectKeys(deletedKeys);
 
   // 2. Remove from custom projects if present
@@ -971,9 +1231,8 @@ export async function deleteProject(
     const customProjects = getCustomProjects();
     const filteredCustom = customProjects.filter((p) => {
       const pId = p.id.toLowerCase().trim();
-      const pTitle = p.title.toLowerCase().trim();
       if (pId === normalizedId) return false;
-      if (normalizedTitle && pTitle === normalizedTitle) return false;
+      if (isCustom && normalizedTitle && normalizeTitle(p.title) === normalizedTitle) return false;
       return true;
     });
     if (filteredCustom.length !== customProjects.length) {
@@ -981,13 +1240,18 @@ export async function deleteProject(
     }
   } catch (_) {}
 
-  // 3. Remove from overrides
+  // 3. Remove matching entries from overrides
   try {
     const overrides = getProjectOverrides();
     let overrideChanged = false;
     for (const key of Object.keys(overrides)) {
+      const ov = overrides[key];
       const k = key.toLowerCase().trim();
-      if (k === normalizedId || (normalizedTitle && k === normalizedTitle)) {
+      if (
+        k === normalizedId ||
+        ov?.id?.toLowerCase().trim() === normalizedId ||
+        ov?.originalId?.toLowerCase().trim() === normalizedId
+      ) {
         delete overrides[key];
         delete memoryOverrides[key];
         overrideChanged = true;
@@ -998,204 +1262,31 @@ export async function deleteProject(
     }
   } catch (_) {}
 
-  // 4. Invalidate in-memory cache
   cachedResult = null;
 
-  // 5. Sync updated catalog to project_catalog_data.xlsx and .csv
-  let csvUpdated = false;
-  let xlsxUpdated = false;
+  // 4. Sync updated catalog to project_catalog_data.xlsx and .csv
+  let syncRes: ExcelSyncResult = { csvUpdated: false, xlsxUpdated: false };
   try {
     const remaining = await getProjects(true);
-    const syncRes = syncToExcelFiles(remaining.chronologicalProjects || remaining.projects);
-    csvUpdated = syncRes.csvUpdated;
-    xlsxUpdated = syncRes.xlsxUpdated;
+    syncRes = syncToExcelFiles(remaining.chronologicalProjects || remaining.projects);
   } catch (err) {
     console.warn('Excel sync on delete error:', err);
   }
 
-  // 6. Push delete notice to Google Sheet webhook if configured
+  // 5. Push delete notice to Catalog Google Sheet webhook if configured
   try {
     const webhookUrl = getGoogleSheetWebhookUrl();
-    if (webhookUrl) {
-      fetch(webhookUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: 'delete', id, title }),
-      }).catch(() => {});
+    if (webhookUrl && title) {
+      postWebhookPayload(webhookUrl, { action: 'delete', id, title }).catch(() => {});
     }
   } catch (_) {}
 
   return {
     success: true,
-    excelUpdated: csvUpdated || xlsxUpdated,
-    message: `Project permanently deleted from catalog & Excel files updated.`,
+    excelUpdated: syncRes.csvUpdated || syncRes.xlsxUpdated,
+    csvUpdated: syncRes.csvUpdated,
+    xlsxUpdated: syncRes.xlsxUpdated,
+    excelWarning: syncRes.xlsxError || syncRes.csvError,
+    message: 'Project permanently deleted from catalog & Excel files updated.',
   };
 }
-
-/**
- * Push components for a single project directly to Google Sheets Webhook
- */
-export async function pushComponentsToGoogleSheet(data: {
-  projectTitle: string;
-  components: any[];
-  notes?: string;
-  clientPhone?: string;
-  clientName?: string;
-  budget?: string;
-  deadline?: string;
-}): Promise<{ success: boolean; message: string }> {
-  const webhookUrl = getGoogleSheetWebhookUrl();
-  if (!webhookUrl) {
-    return { success: false, message: 'Google Sheets Webhook URL not configured' };
-  }
-
-  try {
-    const payload = {
-      action: 'save_components',
-      projectTitle: data.projectTitle,
-      components: data.components || [],
-      notes: data.notes || '',
-      clientPhone: data.clientPhone || '',
-      clientName: data.clientName || '',
-      budget: data.budget || '',
-      deadline: data.deadline || '',
-    };
-
-    const res = await fetch(webhookUrl, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-      redirect: 'follow',
-    });
-
-    if (res.ok) {
-      return {
-        success: true,
-        message: `Successfully saved ${data.components.length} components for "${data.projectTitle}" to Google Sheets!`,
-      };
-    } else {
-      return { success: false, message: `Google Sheet Webhook returned HTTP ${res.status}` };
-    }
-  } catch (err: any) {
-    console.warn('Google Sheet components sync warning:', err.message);
-    return { success: false, message: err.message || 'Failed to sync components with Google Sheet' };
-  }
-}
-
-/**
- * Batch push all components in vault to Google Sheets Webhook
- */
-export async function pushAllComponentsToGoogleSheet(vault: Record<string, any>): Promise<{
-  success: boolean;
-  message: string;
-  savedCount?: number;
-}> {
-  const webhookUrl = getGoogleSheetWebhookUrl();
-  if (!webhookUrl) {
-    return { success: false, message: 'Google Sheets Webhook URL not configured' };
-  }
-
-  try {
-    const payload = {
-      action: 'save_all_components',
-      vault,
-    };
-
-    const res = await fetch(webhookUrl, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-      redirect: 'follow',
-    });
-
-    if (res.ok) {
-      const data = await res.json().catch(() => ({}));
-      return {
-        success: true,
-        message: data.message || `Successfully synced ${Object.keys(vault).length} project component vaults to Google Sheets!`,
-        savedCount: data.savedCount || Object.keys(vault).length,
-      };
-    } else {
-      return { success: false, message: `Google Sheet Webhook returned HTTP ${res.status}` };
-    }
-  } catch (err: any) {
-    console.warn('Batch push components warning:', err.message);
-    return { success: false, message: err.message };
-  }
-}
-
-/**
- * Fetch components for all projects from Google Sheets Webhook (accessible across any device)
- */
-export async function fetchComponentsFromGoogleSheet(): Promise<{
-  success: boolean;
-  vault?: Record<string, any>;
-  count?: number;
-  message?: string;
-}> {
-  const webhookUrl = getGoogleSheetWebhookUrl();
-  if (!webhookUrl) {
-    return { success: false, message: 'Google Sheets Webhook URL not configured' };
-  }
-
-  try {
-    // 1. Try GET request with action=get_components
-    const url = new URL(webhookUrl);
-    url.searchParams.set('action', 'get_components');
-
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 12000);
-
-    let res = await fetch(url.toString(), {
-      method: 'GET',
-      signal: controller.signal,
-      headers: { Accept: 'application/json, text/plain, */*' },
-      redirect: 'follow',
-      cache: 'no-store',
-    });
-    clearTimeout(timeoutId);
-
-    // Fallback to POST if GET fails or returns non-JSON
-    let data: any = null;
-    if (res.ok) {
-      try {
-        data = await res.json();
-      } catch (_) {}
-    }
-
-    if (!data || !data.vault) {
-      const postController = new AbortController();
-      const pTimeout = setTimeout(() => postController.abort(), 12000);
-      res = await fetch(webhookUrl, {
-        method: 'POST',
-        signal: postController.signal,
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: 'get_components' }),
-        redirect: 'follow',
-        cache: 'no-store',
-      });
-      clearTimeout(pTimeout);
-      if (res.ok) {
-        data = await res.json().catch(() => null);
-      }
-    }
-
-    if (data && data.vault && typeof data.vault === 'object') {
-      return {
-        success: true,
-        vault: data.vault,
-        count: Object.keys(data.vault).length,
-        message: `Loaded ${Object.keys(data.vault).length} component entries from Google Sheets!`,
-      };
-    }
-
-    return {
-      success: false,
-      message: 'Google Sheet Webhook returned no components vault or returned catalog format',
-    };
-  } catch (err: any) {
-    console.warn('Fetch components from Google Sheet warning:', err.message);
-    return { success: false, message: err.message };
-  }
-}
-

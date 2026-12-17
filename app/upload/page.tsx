@@ -1,17 +1,16 @@
 'use client';
 
-import { useState, useEffect, useMemo } from 'react';
+import { useState, useEffect, useMemo, useRef } from 'react';
 import Link from 'next/link';
-import { useRouter } from 'next/navigation';
-import { 
-  ArrowLeft, 
-  UploadCloud, 
-  FileText, 
-  PlusCircle, 
-  RefreshCw, 
-  Download, 
-  ExternalLink, 
-  CheckCircle2, 
+import * as XLSX from 'xlsx';
+import {
+  ArrowLeft,
+  UploadCloud,
+  PlusCircle,
+  RefreshCw,
+  Download,
+  ExternalLink,
+  CheckCircle2,
   AlertCircle,
   Table,
   Check,
@@ -26,25 +25,216 @@ import {
   IndianRupee,
   ChevronLeft,
   ChevronRight,
-  Cpu
+  ArrowUpDown,
+  CopyCheck,
+  AlertTriangle,
 } from 'lucide-react';
 import { GOOGLE_SHEET_VIEW_URL } from '@/lib/constants';
 import { Project, ProjectKind, parseBranches, parseDomains } from '@/lib/types';
-import ProjectComponentsManager from '@/components/ProjectComponentsManager';
+import { analyzeProjectTitles, normalizeCatalogTitle } from '@/lib/titleSimilarity';
+
+const normalizeTitleClient = normalizeCatalogTitle;
+
+const EDIT_PRICE_OPTIONS = [
+  { id: 'all', label: 'All Budgets', min: 0, max: 1000000 },
+  { id: 'under-5k', label: 'Under ₹5,000', min: 0, max: 5000 },
+  { id: 'under-10k', label: 'Under ₹10,000', min: 0, max: 10000 },
+  { id: '10k-15k', label: '₹10,000 - ₹15,000', min: 10000, max: 15000 },
+  { id: '15k-20k', label: '₹15,000 - ₹20,000', min: 15000, max: 20000 },
+  { id: '20k-25k', label: '₹20,000 - ₹25,000', min: 20000, max: 25000 },
+  { id: 'above-25k', label: '₹25,000 & Above', min: 25000, max: 1000000 },
+];
 
 const BRANCH_OPTIONS = ['ECE', 'CSE', 'EEE', 'Mechanical', 'Civil', 'Medical', 'Other'];
 const DOMAIN_OPTIONS = ['IoT', 'Embedded', 'Robotics', 'Machine Learning', 'Simulation', 'Large AI', 'Other'];
 
+const CATALOG_APPS_SCRIPT_CODE = `// Google Apps Script for EasiCart Project Catalog Auto-Update
+function normalizeTitle_(val) {
+  return String(val || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+}
+
+function doPost(e) {
+  var sheet = SpreadsheetApp.getActiveSpreadsheet().getSheets()[0];
+  var data = JSON.parse(e.postData.contents);
+
+  // 1. Handle Updating Existing Project Row
+  if (data.action === 'update' && data.project) {
+    var p = data.project;
+    var targetTitle = normalizeTitle_(data.originalTitle || p.title);
+    var lastRow = sheet.getLastRow();
+    if (lastRow > 1) {
+      var titles = sheet.getRange(2, 1, lastRow - 1, 1).getValues();
+      for (var i = 0; i < titles.length; i++) {
+        if (normalizeTitle_(titles[i][0]) === targetTitle) {
+          var rowIndex = i + 2;
+          sheet.getRange(rowIndex, 1, 1, 10).setValues([[
+            p.title || '',
+            p.domain || '',
+            p.branch || '',
+            p.type || '',
+            p.price || '',
+            p.description || '',
+            p.imageUrl || 'ADD_IMAGE_LINK',
+            p.demoVideoUrl || 'ADD_VIDEO_LINK',
+            Array.isArray(p.tags) ? p.tags.join(', ') : (p.tags || ''),
+            p.featured ? 'TRUE' : 'FALSE'
+          ]]);
+          return ContentService.createTextOutput(JSON.stringify({ status: 'success', action: 'updated', row: rowIndex }))
+            .setMimeType(ContentService.MimeType.JSON);
+        }
+      }
+    }
+  }
+
+  // 2. Handle Deleting Project Row
+  if (data.action === 'delete') {
+    var delTitle = normalizeTitle_(data.title);
+    var lastRowDel = sheet.getLastRow();
+    if (delTitle && lastRowDel > 1) {
+      var delTitles = sheet.getRange(2, 1, lastRowDel - 1, 1).getValues();
+      for (var j = delTitles.length - 1; j >= 0; j--) {
+        if (normalizeTitle_(delTitles[j][0]) === delTitle) {
+          sheet.deleteRow(j + 2);
+          return ContentService.createTextOutput(JSON.stringify({ status: 'success', action: 'deleted', row: j + 2 }))
+            .setMimeType(ContentService.MimeType.JSON);
+        }
+      }
+    }
+    return ContentService.createTextOutput(JSON.stringify({ status: 'success', action: 'not_found' }))
+      .setMimeType(ContentService.MimeType.JSON);
+  }
+
+  // 3. Handle Appending New Project Rows
+  var rows = Array.isArray(data) ? data : (data.projects || [data]);
+  var appendedCount = 0;
+  rows.forEach(function(p) {
+    if (p && p.title) {
+      sheet.appendRow([
+        p.title || '',
+        p.domain || '',
+        p.branch || '',
+        p.type || '',
+        p.price || '',
+        p.description || '',
+        p.imageUrl || 'ADD_IMAGE_LINK',
+        p.demoVideoUrl || 'ADD_VIDEO_LINK',
+        Array.isArray(p.tags) ? p.tags.join(', ') : (p.tags || ''),
+        p.featured ? 'TRUE' : 'FALSE'
+      ]);
+      appendedCount++;
+    }
+  });
+
+  return ContentService.createTextOutput(JSON.stringify({ status: 'success', action: 'appended', count: appendedCount }))
+    .setMimeType(ContentService.MimeType.JSON);
+}`;
+
+function parseCSVClient(text: string): string[][] {
+  const cleanText = (text || '').replace(/^\uFEFF/, '');
+  const rows: string[][] = [];
+  let currentRow: string[] = [];
+  let currentVal = '';
+  let insideQuotes = false;
+
+  for (let i = 0; i < cleanText.length; i++) {
+    const char = cleanText[i];
+    const nextChar = cleanText[i + 1];
+
+    if (char === '"') {
+      if (insideQuotes && nextChar === '"') {
+        currentVal += '"';
+        i++;
+      } else {
+        insideQuotes = !insideQuotes;
+      }
+    } else if (char === ',' && !insideQuotes) {
+      currentRow.push(currentVal.trim());
+      currentVal = '';
+    } else if ((char === '\r' || char === '\n') && !insideQuotes) {
+      if (char === '\r' && nextChar === '\n') {
+        i++;
+      }
+      currentRow.push(currentVal.trim());
+      if (currentRow.some((c) => c.length > 0)) {
+        rows.push(currentRow);
+      }
+      currentRow = [];
+      currentVal = '';
+    } else {
+      currentVal += char;
+    }
+  }
+
+  if (currentVal.length > 0 || currentRow.length > 0) {
+    currentRow.push(currentVal.trim());
+    if (currentRow.some((c) => c.length > 0)) {
+      rows.push(currentRow);
+    }
+  }
+
+  return rows;
+}
+
+function mapSpreadsheetRowsToProjects(rows: string[][]) {
+  if (rows.length < 2) {
+    throw new Error('File must have at least one header row and one data row.');
+  }
+
+  const headers = rows[0].map((h) => String(h || '').trim().toLowerCase());
+  const titleIdx = headers.findIndex((h) => h.includes('title'));
+  const domainIdx = headers.findIndex((h) => h.includes('domain'));
+  const branchIdx = headers.findIndex((h) => h.includes('branch'));
+  const typeIdx = headers.findIndex((h) => h.includes('type'));
+  const priceIdx = headers.findIndex((h) => h.includes('price') || h.includes('cost'));
+  const descIdx = headers.findIndex((h) => h.includes('desc'));
+  const demoIdx = headers.findIndex((h) => h.includes('video') || h.includes('demo'));
+  const tagsIdx = headers.findIndex((h) => h.includes('tag'));
+  const featIdx = headers.findIndex((h) => h.includes('feat'));
+
+  const parsed: any[] = [];
+  for (let i = 1; i < rows.length; i++) {
+    const cells = rows[i];
+    const title = String(titleIdx >= 0 ? cells[titleIdx] : cells[0] || '').trim();
+    if (!title) continue;
+
+    const rawPrice = String(priceIdx >= 0 ? cells[priceIdx] : cells[4] || '10000').replace(/[^0-9.]/g, '');
+    const price = Math.round(parseFloat(rawPrice)) || 10000;
+    const rawType = String(typeIdx >= 0 ? cells[typeIdx] : cells[3] || 'Prototype').trim().toLowerCase();
+    const rawDemo = String(demoIdx >= 0 ? cells[demoIdx] : cells[7] || '').trim();
+    const rawTags = String(tagsIdx >= 0 ? cells[tagsIdx] : cells[8] || '').trim();
+    const rawFeat = String(featIdx >= 0 ? cells[featIdx] : cells[9] || 'FALSE').trim().toUpperCase();
+
+    parsed.push({
+      title,
+      domain: String(domainIdx >= 0 ? cells[domainIdx] : cells[1] || 'IoT').trim() || 'IoT',
+      branch: String(branchIdx >= 0 ? cells[branchIdx] : cells[2] || 'ECE').trim() || 'ECE',
+      type: rawType === 'product' ? 'Product' : 'Prototype',
+      price,
+      description: String(descIdx >= 0 ? cells[descIdx] : cells[5] || '').trim(),
+      demoVideoUrl: rawDemo && !rawDemo.includes('ADD_VIDEO_LINK') ? rawDemo : undefined,
+      tags: rawTags
+        ? rawTags
+            .split(/[;,]/)
+            .map((t) => t.trim().replace(/^#/, ''))
+            .filter(Boolean)
+        : [],
+      featured: rawFeat === 'TRUE' || rawFeat === 'YES' || rawFeat === '1',
+    });
+  }
+
+  return parsed;
+}
+
 export default function UploadPage() {
-  const router = useRouter();
-  const [activeTab, setActiveTab] = useState<'components' | 'form' | 'csv' | 'edit' | 'sheet'>('components');
+  const [activeTab, setActiveTab] = useState<'form' | 'csv' | 'edit' | 'sheet'>('form');
+  const batchFileInputRef = useRef<HTMLInputElement>(null);
 
   // Read URL search param for tab
   useEffect(() => {
     if (typeof window !== 'undefined') {
       const params = new URLSearchParams(window.location.search);
       const tabParam = params.get('tab');
-      if (tabParam && ['components', 'form', 'csv', 'edit', 'sheet'].includes(tabParam)) {
+      if (tabParam && ['form', 'csv', 'edit', 'sheet'].includes(tabParam)) {
         setActiveTab(tabParam as any);
       }
     }
@@ -68,7 +258,7 @@ export default function UploadPage() {
   const [formSuccess, setFormSuccess] = useState<string | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
 
-  // CSV Upload State
+  // Batch CSV / Excel Upload State
   const [csvFile, setCsvFile] = useState<File | null>(null);
   const [parsedRows, setParsedRows] = useState<any[]>([]);
   const [csvUploading, setCsvUploading] = useState(false);
@@ -90,6 +280,9 @@ export default function UploadPage() {
   const [editSearch, setEditSearch] = useState('');
   const [editDomainFilter, setEditDomainFilter] = useState('All');
   const [editBranchFilter, setEditBranchFilter] = useState('All');
+  const [editPriceFilter, setEditPriceFilter] = useState('all');
+  const [editSortBy, setEditSortBy] = useState<'recent' | 'price-asc' | 'price-desc' | 'title-asc'>('recent');
+  const [titleMatchFilter, setTitleMatchFilter] = useState<'all' | 'duplicates' | 'similar'>('all');
   const [currentPage, setCurrentPage] = useState(1);
   const pageSize = 20;
 
@@ -114,7 +307,7 @@ export default function UploadPage() {
   const [resettingId, setResettingId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
 
-  // Fetch all existing catalog projects for editing
+  // Fetch all existing catalog projects
   const loadExistingProjects = async (force = false) => {
     try {
       setLoadingExisting(true);
@@ -123,47 +316,74 @@ export default function UploadPage() {
       const data = await res.json();
       if (data.projects) {
         let projects: Project[] = data.projects;
+        let delSet = new Set<string>();
+
         // Filter out client-side deleted projects
         try {
           const storedDel = localStorage.getItem('easitronics_deleted_projects');
           if (storedDel) {
             const delArr: string[] = JSON.parse(storedDel);
-            const delSet = new Set(delArr.map((k) => String(k).toLowerCase().trim()));
-            projects = projects.filter(
-              (p) => !delSet.has(p.id.toLowerCase()) && !delSet.has(p.title.toLowerCase().trim())
-            );
+            delSet = new Set(delArr.map((k) => String(k).toLowerCase().trim()));
+            projects = projects.filter((p) => {
+              const idKey = p.id.toLowerCase();
+              const titleKey = normalizeTitleClient(p.title);
+              if (delSet.has(idKey)) return false;
+              if (delSet.has(`row:${idKey}:${titleKey}`)) return false;
+              if (p.source !== 'custom' && delSet.has(titleKey)) return false;
+              return true;
+            });
           }
         } catch (_) {}
 
-        // Merge client-side localStorage overrides for instant resilience
+        // Merge client-side localStorage overrides safely (only matching ID + verified knownTitles/originalTitle)
         try {
           const stored = localStorage.getItem('easitronics_project_overrides');
           if (stored) {
             const overridesObj = JSON.parse(stored);
             projects = projects.map((p) => {
-              const override = overridesObj[p.id] || (p.title ? overridesObj[p.title] : null);
-              if (override) {
-                return { ...p, ...override, isEdited: true };
+              const override = overridesObj[p.id];
+              if (!override) return p;
+
+              const normPTitle = normalizeTitleClient(p.title);
+              const matchesKnown = Array.isArray(override.knownTitles) && override.knownTitles.length > 0
+                ? override.knownTitles.some((kt: string) => normalizeTitleClient(kt) === normPTitle)
+                : !override.originalTitle || normalizeTitleClient(override.originalTitle) === normPTitle;
+
+              if (matchesKnown) {
+                const { originalTitle: _ot, originalId: _oi, knownTitles: _kt, ...clean } = override;
+                return { ...p, ...clean, id: p.id, source: p.source, isEdited: true };
               }
               return p;
             });
           }
         } catch (_) {}
 
-        // Merge client-side localStorage custom projects
+        // Merge client-side localStorage custom projects (respecting deletions)
         try {
           const storedCustom = localStorage.getItem('easitronics_custom_projects');
           if (storedCustom) {
             const customArr: Project[] = JSON.parse(storedCustom);
             const existingIds = new Set(projects.map((p) => p.id));
-            const existingTitles = new Set(projects.map((p) => p.title.toLowerCase().trim()));
-            const missingCustom = customArr.filter(
-              (cp) => !existingIds.has(cp.id) && !existingTitles.has(cp.title.toLowerCase().trim())
-            );
+            const existingTitles = new Set(projects.map((p) => normalizeTitleClient(p.title)));
+            const maxExistingOrder = projects.reduce((m, p) => Math.max(m, p.orderIndex || 0), 0);
+            const missingCustom = customArr
+              .filter(
+                (cp) =>
+                  cp &&
+                  cp.title &&
+                  !delSet.has(cp.id.toLowerCase()) &&
+                  !existingIds.has(cp.id) &&
+                  !existingTitles.has(normalizeTitleClient(cp.title))
+              )
+              .map((cp, idx, arr) => ({
+                ...cp,
+                orderIndex: cp.orderIndex || maxExistingOrder + (arr.length - idx),
+              }));
             projects = [...missingCustom, ...projects];
           }
         } catch (_) {}
 
+        projects.sort((a, b) => (b.orderIndex || 0) - (a.orderIndex || 0));
         setExistingProjects(projects);
       }
     } catch (err) {
@@ -172,6 +392,10 @@ export default function UploadPage() {
       setLoadingExisting(false);
     }
   };
+
+  useEffect(() => {
+    loadExistingProjects();
+  }, []);
 
   useEffect(() => {
     if (activeTab === 'edit') {
@@ -188,14 +412,14 @@ export default function UploadPage() {
     const parsedB = parseBranches(project.branch);
     const standardB = BRANCH_OPTIONS.filter((b) => b !== 'Other');
     const selectedB: string[] = [];
-    let customB = '';
+    const customBranches: string[] = [];
     parsedB.forEach((b) => {
       const match = standardB.find((sb) => sb.toLowerCase() === b.toLowerCase());
       if (match) {
         selectedB.push(match);
       } else {
         selectedB.push('Other');
-        customB = b;
+        customBranches.push(b);
       }
     });
     if (selectedB.length === 0) selectedB.push('ECE');
@@ -204,14 +428,14 @@ export default function UploadPage() {
     const parsedD = parseDomains(project.domain);
     const standardD = DOMAIN_OPTIONS.filter((d) => d !== 'Other');
     const selectedD: string[] = [];
-    let customD = '';
+    const customDomains: string[] = [];
     parsedD.forEach((d) => {
       const match = standardD.find((sd) => sd.toLowerCase() === d.toLowerCase());
       if (match) {
         selectedD.push(match);
       } else {
         selectedD.push('Other');
-        customD = d;
+        customDomains.push(d);
       }
     });
     if (selectedD.length === 0) selectedD.push('IoT');
@@ -219,9 +443,9 @@ export default function UploadPage() {
     setEditFormData({
       title: project.title,
       branches: Array.from(new Set(selectedB)),
-      customBranch: customB,
+      customBranch: customBranches.join(', '),
       domains: Array.from(new Set(selectedD)),
-      customDomain: customD,
+      customDomain: customDomains.join(', '),
       type: project.type,
       price: String(project.price),
       description: project.description,
@@ -240,19 +464,25 @@ export default function UploadPage() {
       return;
     }
 
-    // Assemble branches
     const activeBranches = editFormData.branches.filter((b) => b !== 'Other');
     if (editFormData.branches.includes('Other') && editFormData.customBranch.trim()) {
-      activeBranches.push(editFormData.customBranch.trim());
+      editFormData.customBranch
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean)
+        .forEach((s) => activeBranches.push(s));
     }
-    const finalBranches = activeBranches.length > 0 ? activeBranches.join(', ') : 'ECE';
+    const finalBranches = activeBranches.length > 0 ? Array.from(new Set(activeBranches)).join(', ') : 'ECE';
 
-    // Assemble domains
     const activeDomains = editFormData.domains.filter((d) => d !== 'Other');
     if (editFormData.domains.includes('Other') && editFormData.customDomain.trim()) {
-      activeDomains.push(editFormData.customDomain.trim());
+      editFormData.customDomain
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean)
+        .forEach((s) => activeDomains.push(s));
     }
-    const finalDomains = activeDomains.length > 0 ? activeDomains.join(', ') : 'IoT';
+    const finalDomains = activeDomains.length > 0 ? Array.from(new Set(activeDomains)).join(', ') : 'IoT';
 
     setEditSaving(true);
     setEditSuccessMsg(null);
@@ -269,7 +499,7 @@ export default function UploadPage() {
           branch: finalBranches,
           domain: finalDomains,
           type: editFormData.type,
-          price: parseInt(editFormData.price.replace(/[^0-9]/g, ''), 10) || 10000,
+          price: Math.round(parseFloat(editFormData.price.replace(/[^0-9.]/g, ''))) || 10000,
           description: editFormData.description.trim(),
           tags: editFormData.tags
             .split(',')
@@ -292,13 +522,45 @@ export default function UploadPage() {
         prev.map((p) => (p.id === editingProject.id ? updatedProj : p))
       );
 
-      // 2. Persist to localStorage for immediate resilience
+      // 2. Persist in localStorage scoped strictly by project ID (never by title across unrelated entries)
       try {
+        if (editingProject.id.startsWith('custom-')) {
+          const storedCustom = localStorage.getItem('easitronics_custom_projects');
+          if (storedCustom) {
+            const customArr: Project[] = JSON.parse(storedCustom);
+            const nextCustom = customArr.map((cp) => (cp.id === editingProject.id ? updatedProj : cp));
+            localStorage.setItem('easitronics_custom_projects', JSON.stringify(nextCustom));
+          }
+        }
+
         const stored = localStorage.getItem('easitronics_project_overrides');
         const overridesObj = stored ? JSON.parse(stored) : {};
-        overridesObj[editingProject.id] = updatedProj;
-        if (editingProject.title) overridesObj[editingProject.title] = updatedProj;
-        if (updatedProj.title) overridesObj[updatedProj.title] = updatedProj;
+        const prevOv = overridesObj[editingProject.id];
+        const knownTitles = Array.from(
+          new Set(
+            [
+              ...(Array.isArray(prevOv?.knownTitles) ? prevOv.knownTitles : []),
+              prevOv?.originalTitle || '',
+              editingProject.title,
+              updatedProj.title,
+            ]
+              .map((t: string) => normalizeTitleClient(t))
+              .filter(Boolean)
+          )
+        );
+        overridesObj[editingProject.id] = {
+          ...updatedProj,
+          originalTitle: prevOv?.originalTitle || editingProject.title,
+          originalId: editingProject.id,
+          knownTitles,
+        };
+        // Clean legacy title keys so they don't overwrite other projects
+        if (editingProject.title && overridesObj[editingProject.title]?.id === editingProject.id) {
+          delete overridesObj[editingProject.title];
+        }
+        if (updatedProj.title && overridesObj[updatedProj.title]?.id === editingProject.id) {
+          delete overridesObj[updatedProj.title];
+        }
         localStorage.setItem('easitronics_project_overrides', JSON.stringify(overridesObj));
       } catch (err) {
         console.warn('LocalStorage save warning:', err);
@@ -306,9 +568,12 @@ export default function UploadPage() {
 
       let successMsg = `Project "${updatedProj.title}" updated successfully!`;
       if (data.sheetSynced) {
-        successMsg += ' ✨ Live Google Sheet automatically updated.';
-      } else {
-        successMsg += ' Saved to catalog & Excel files (.xlsx & .csv).';
+        successMsg += ' Live Google Sheet automatically updated.';
+      }
+      if (data.xlsxUpdated && data.csvUpdated) {
+        successMsg += ' Saved to Excel files (.xlsx & .csv).';
+      } else if (data.excelWarning) {
+        successMsg += ` Note: ${data.excelWarning}`;
       }
 
       setEditSuccessMsg(successMsg);
@@ -328,22 +593,18 @@ export default function UploadPage() {
     try {
       const res = await fetch(
         `/api/projects?id=${encodeURIComponent(id)}&title=${encodeURIComponent(title)}&action=reset`,
-        {
-          method: 'DELETE',
-        }
+        { method: 'DELETE' }
       );
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Failed to reset project');
 
-      // Clear from localStorage
       try {
         const stored = localStorage.getItem('easitronics_project_overrides');
         if (stored) {
           const overridesObj = JSON.parse(stored);
           delete overridesObj[id];
           delete overridesObj[id.toLowerCase()];
-          delete overridesObj[title];
-          delete overridesObj[title.toLowerCase().trim()];
+          if (overridesObj[title]?.id === id) delete overridesObj[title];
           localStorage.setItem('easitronics_project_overrides', JSON.stringify(overridesObj));
         }
       } catch (_) {}
@@ -371,34 +632,41 @@ export default function UploadPage() {
     try {
       const res = await fetch(
         `/api/projects?id=${encodeURIComponent(id)}&title=${encodeURIComponent(title)}&action=delete`,
-        {
-          method: 'DELETE',
-        }
+        { method: 'DELETE' }
       );
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Failed to delete project');
 
-      // 1. Remove from local existingProjects list immediately
-      setExistingProjects((prev) => prev.filter((p) => p.id !== id && p.title !== title));
+      // 1. Remove from local existingProjects list immediately (match exact ID)
+      setExistingProjects((prev) => prev.filter((p) => p.id !== id));
 
-      // 2. Clear from localStorage overrides & record in deleted list
+      // 2. Clean localStorage custom projects, overrides, and record scoped deleted key
       try {
+        const storedCustom = localStorage.getItem('easitronics_custom_projects');
+        if (storedCustom) {
+          const customArr: Project[] = JSON.parse(storedCustom);
+          const filteredCustom = customArr.filter((cp) => cp.id !== id);
+          localStorage.setItem('easitronics_custom_projects', JSON.stringify(filteredCustom));
+        }
+
         const stored = localStorage.getItem('easitronics_project_overrides');
         if (stored) {
           const overridesObj = JSON.parse(stored);
           delete overridesObj[id];
           delete overridesObj[id.toLowerCase()];
-          delete overridesObj[title];
-          delete overridesObj[title.toLowerCase().trim()];
+          if (overridesObj[title]?.id === id) delete overridesObj[title];
           localStorage.setItem('easitronics_project_overrides', JSON.stringify(overridesObj));
         }
+
         const storedDel = localStorage.getItem('easitronics_deleted_projects');
-        const delArr = storedDel ? JSON.parse(storedDel) : [];
-        delArr.push(id.toLowerCase(), title.toLowerCase().trim());
-        localStorage.setItem('easitronics_deleted_projects', JSON.stringify(delArr));
+        const delArr: string[] = storedDel ? JSON.parse(storedDel) : [];
+        delArr.push(id.toLowerCase());
+        if (!id.startsWith('custom-')) {
+          delArr.push(`row:${id.toLowerCase()}:${normalizeTitleClient(title)}`);
+        }
+        localStorage.setItem('easitronics_deleted_projects', JSON.stringify(Array.from(new Set(delArr))));
       } catch (_) {}
 
-      // Close modal if open
       if (editingProject && editingProject.id === id) {
         setEditingProject(null);
       }
@@ -411,8 +679,21 @@ export default function UploadPage() {
     }
   };
 
+  const titleAnalysis = useMemo(() => analyzeProjectTitles(existingProjects), [existingProjects]);
+
   const filteredExisting = useMemo(() => {
-    return existingProjects.filter((p) => {
+    const selectedBudget = EDIT_PRICE_OPTIONS.find((opt) => opt.id === editPriceFilter);
+
+    const list = existingProjects.filter((p) => {
+      if (titleMatchFilter === 'duplicates' && !titleAnalysis.duplicateIds.has(p.id)) {
+        return false;
+      }
+      if (titleMatchFilter === 'similar' && !titleAnalysis.similarIds.has(p.id)) {
+        return false;
+      }
+      if (selectedBudget && selectedBudget.id !== 'all') {
+        if (p.price < selectedBudget.min || p.price > selectedBudget.max) return false;
+      }
       if (editDomainFilter !== 'All') {
         const pDomains = parseDomains(p.domain).map((d) => d.toLowerCase());
         if (!pDomains.includes(editDomainFilter.toLowerCase())) return false;
@@ -433,9 +714,47 @@ export default function UploadPage() {
       }
       return true;
     });
-  }, [existingProjects, editDomainFilter, editBranchFilter, editSearch]);
+
+    if (titleMatchFilter === 'duplicates') {
+      return [...list].sort((a, b) => {
+        const na = normalizeTitleClient(a.title);
+        const nb = normalizeTitleClient(b.title);
+        if (na !== nb) return na.localeCompare(nb);
+        return (b.orderIndex || 0) - (a.orderIndex || 0);
+      });
+    }
+
+    if (titleMatchFilter === 'similar') {
+      return [...list].sort((a, b) => {
+        const topA = titleAnalysis.similarMatchesById.get(a.id)?.[0];
+        const topB = titleAnalysis.similarMatchesById.get(b.id)?.[0];
+        const keyA = topA ? [normalizeTitleClient(a.title), normalizeTitleClient(topA.project.title)].sort()[0] : normalizeTitleClient(a.title);
+        const keyB = topB ? [normalizeTitleClient(b.title), normalizeTitleClient(topB.project.title)].sort()[0] : normalizeTitleClient(b.title);
+        if (keyA !== keyB) return keyA.localeCompare(keyB);
+        return (b.orderIndex || 0) - (a.orderIndex || 0);
+      });
+    }
+
+    return [...list].sort((a, b) => {
+      if (editSortBy === 'price-asc') {
+        if (a.price !== b.price) return a.price - b.price;
+      } else if (editSortBy === 'price-desc') {
+        if (a.price !== b.price) return b.price - a.price;
+      } else if (editSortBy === 'title-asc') {
+        return a.title.localeCompare(b.title);
+      }
+      return (b.orderIndex || 0) - (a.orderIndex || 0);
+    });
+  }, [existingProjects, titleMatchFilter, titleAnalysis, editPriceFilter, editDomainFilter, editBranchFilter, editSearch, editSortBy]);
 
   const totalPages = Math.ceil(filteredExisting.length / pageSize) || 1;
+
+  useEffect(() => {
+    if (currentPage > totalPages) {
+      setCurrentPage(totalPages);
+    }
+  }, [currentPage, totalPages]);
+
   const paginatedProjects = useMemo(() => {
     const start = (currentPage - 1) * pageSize;
     return filteredExisting.slice(start, start + pageSize);
@@ -454,6 +773,39 @@ export default function UploadPage() {
       .catch(() => {});
   }, []);
 
+  const syncLocalStorageOnAdded = (addedProjects: Project[]) => {
+    if (addedProjects.length === 0) return;
+
+    const nowBase = Date.now();
+    const withOrder = addedProjects.map((p, idx) => ({
+      ...p,
+      orderIndex: p.orderIndex && p.orderIndex > nowBase ? p.orderIndex : nowBase + idx,
+    }));
+
+    setExistingProjects((prev) => {
+      const existingIds = new Set(prev.map((p) => p.id));
+      const fresh = withOrder.filter((p) => !existingIds.has(p.id));
+      return [...fresh, ...prev].sort((a, b) => (b.orderIndex || 0) - (a.orderIndex || 0));
+    });
+
+    try {
+      const addedNormTitles = new Set(withOrder.map((p) => normalizeTitleClient(p.title)));
+
+      const storedDel = localStorage.getItem('easitronics_deleted_projects');
+      if (storedDel) {
+        const delArr: string[] = JSON.parse(storedDel);
+        const cleanedDel = delArr.filter((k) => !addedNormTitles.has(k.toLowerCase().trim()));
+        localStorage.setItem('easitronics_deleted_projects', JSON.stringify(cleanedDel));
+      }
+
+      const storedCustom = localStorage.getItem('easitronics_custom_projects');
+      const customArr: Project[] = storedCustom ? JSON.parse(storedCustom) : [];
+      const existingIds = new Set(customArr.map((p) => p.id));
+      const toPrepend = withOrder.filter((p) => !existingIds.has(p.id));
+      localStorage.setItem('easitronics_custom_projects', JSON.stringify([...toPrepend, ...customArr]));
+    } catch (_) {}
+  };
+
   // Handle Single Project Submission
   const handleFormSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -469,15 +821,23 @@ export default function UploadPage() {
 
     const activeBranches = formData.branches.filter((b) => b !== 'Other');
     if (formData.branches.includes('Other') && formData.customBranch.trim()) {
-      activeBranches.push(formData.customBranch.trim());
+      formData.customBranch
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean)
+        .forEach((s) => activeBranches.push(s));
     }
-    const finalBranches = activeBranches.length > 0 ? activeBranches.join(', ') : 'ECE';
+    const finalBranches = activeBranches.length > 0 ? Array.from(new Set(activeBranches)).join(', ') : 'ECE';
 
     const activeDomains = formData.domains.filter((d) => d !== 'Other');
     if (formData.domains.includes('Other') && formData.customDomain.trim()) {
-      activeDomains.push(formData.customDomain.trim());
+      formData.customDomain
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean)
+        .forEach((s) => activeDomains.push(s));
     }
-    const finalDomains = activeDomains.length > 0 ? activeDomains.join(', ') : 'IoT';
+    const finalDomains = activeDomains.length > 0 ? Array.from(new Set(activeDomains)).join(', ') : 'IoT';
 
     try {
       const res = await fetch('/api/projects', {
@@ -488,7 +848,7 @@ export default function UploadPage() {
           branch: finalBranches,
           domain: finalDomains,
           type: formData.type,
-          price: parseInt(formData.price.replace(/[^0-9]/g, ''), 10) || 10000,
+          price: Math.round(parseFloat(formData.price.replace(/[^0-9.]/g, ''))) || 10000,
           description: formData.description.trim(),
           tags: formData.tags
             .split(',')
@@ -505,23 +865,22 @@ export default function UploadPage() {
       }
 
       if (result.project) {
-        // 1. Immediately update table in Edit tab
-        setExistingProjects((prev) => [result.project, ...prev]);
-
-        // 2. Persist in client-side localStorage
-        try {
-          const stored = localStorage.getItem('easitronics_custom_projects');
-          const customArr: Project[] = stored ? JSON.parse(stored) : [];
-          customArr.unshift(result.project);
-          localStorage.setItem('easitronics_custom_projects', JSON.stringify(customArr));
-        } catch (_) {}
+        syncLocalStorageOnAdded([result.project]);
       }
 
-      let successMsg = `Project "${formData.title}" added to catalog & saved to local Excel sheet (.xlsx & .csv)!`;
-      if (result.sheetSynced) {
-        successMsg += ' ✨ Live Google Sheet automatically updated!';
+      let successMsg = `Project "${formData.title.trim()}" added to catalog`;
+      if (result.xlsxUpdated && result.csvUpdated) {
+        successMsg += ' & saved to local Excel sheet (.xlsx & .csv)!';
+      } else if (result.excelWarning) {
+        successMsg += `! (${result.excelWarning})`;
       } else {
-        successMsg += ' (Note: To sync live to your online Google Sheet, configure the Google Sheet Webhook in the Sync tab).';
+        successMsg += '!';
+      }
+
+      if (result.sheetSynced) {
+        successMsg += ' Live Catalog Google Sheet automatically updated.';
+      } else {
+        successMsg += ' (To sync live to your online Catalog Google Sheet, configure the Webhook in the Google Sheet Sync tab).';
       }
       setFormSuccess(successMsg);
 
@@ -546,8 +905,8 @@ export default function UploadPage() {
     }
   };
 
-  // Parse CSV client-side for immediate preview
-  const handleCsvFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+  // Parse CSV or Excel (.xlsx / .xls) client-side for immediate preview
+  const handleBatchFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
 
@@ -555,53 +914,52 @@ export default function UploadPage() {
     setCsvSuccess(null);
     setCsvError(null);
 
+    const fileNameLower = file.name.toLowerCase();
+    const isExcel = fileNameLower.endsWith('.xlsx') || fileNameLower.endsWith('.xls');
+
     const reader = new FileReader();
     reader.onload = (event) => {
       try {
-        const text = event.target?.result as string;
-        const lines = text.split(/\r?\n/).filter((l) => l.trim().length > 0);
-        if (lines.length < 2) {
-          throw new Error('CSV file must have at least one header and one data row.');
-        }
+        let rows: string[][] = [];
 
-        const headers = lines[0].split(',').map((h) => h.trim().replace(/^"|"$/g, '').toLowerCase());
-        const titleIdx = headers.findIndex((h) => h.includes('title'));
-        const domainIdx = headers.findIndex((h) => h.includes('domain'));
-        const branchIdx = headers.findIndex((h) => h.includes('branch'));
-        const typeIdx = headers.findIndex((h) => h.includes('type'));
-        const priceIdx = headers.findIndex((h) => h.includes('price') || h.includes('cost'));
-        const descIdx = headers.findIndex((h) => h.includes('desc'));
-        const tagsIdx = headers.findIndex((h) => h.includes('tag'));
-
-        const rows: any[] = [];
-        for (let i = 1; i < lines.length; i++) {
-          const rawCells = lines[i].split(/,(?=(?:(?:[^"]*"){2})*[^"]*$)/);
-          const cleanCells = rawCells.map((c) => c.trim().replace(/^"|"$/g, ''));
-          const title = titleIdx >= 0 ? cleanCells[titleIdx] : cleanCells[0] || '';
-          if (!title) continue;
-
-          rows.push({
-            title,
-            domain: domainIdx >= 0 ? cleanCells[domainIdx] : 'IoT',
-            branch: branchIdx >= 0 ? cleanCells[branchIdx] : 'ECE',
-            type: (typeIdx >= 0 && cleanCells[typeIdx]?.toLowerCase() === 'product') ? 'Product' : 'Prototype',
-            price: parseInt(String(priceIdx >= 0 ? cleanCells[priceIdx] : '10000').replace(/[^0-9]/g, ''), 10) || 10000,
-            description: descIdx >= 0 ? cleanCells[descIdx] : '',
-            tags: tagsIdx >= 0 && cleanCells[tagsIdx] ? cleanCells[tagsIdx].split(';').join(',').split(',') : [],
-            featured: false,
+        if (isExcel) {
+          const data = new Uint8Array(event.target?.result as ArrayBuffer);
+          const workbook = XLSX.read(data, { type: 'array' });
+          const firstSheet = workbook.SheetNames[0];
+          if (!firstSheet) {
+            throw new Error('Excel workbook has no sheets.');
+          }
+          const rawRows = XLSX.utils.sheet_to_json<any[]>(workbook.Sheets[firstSheet], {
+            header: 1,
+            defval: '',
           });
+          rows = rawRows
+            .map((r) => r.map((cell) => String(cell ?? '').trim()))
+            .filter((r) => r.some((cell) => cell.length > 0));
+        } else {
+          const text = event.target?.result as string;
+          rows = parseCSVClient(text);
         }
 
-        setParsedRows(rows);
+        const parsed = mapSpreadsheetRowsToProjects(rows);
+        if (parsed.length === 0) {
+          throw new Error('No valid project rows with a Title column were found in this file.');
+        }
+        setParsedRows(parsed);
       } catch (err: any) {
-        setCsvError(`Failed to parse CSV: ${err.message}`);
+        setCsvError(`Failed to parse file: ${err.message}`);
         setParsedRows([]);
       }
     };
-    reader.readAsText(file);
+
+    if (isExcel) {
+      reader.readAsArrayBuffer(file);
+    } else {
+      reader.readAsText(file);
+    }
   };
 
-  // Batch import parsed CSV rows
+  // Batch import parsed rows
   const handleImportCsv = async () => {
     if (parsedRows.length === 0) return;
     setCsvUploading(true);
@@ -617,16 +975,32 @@ export default function UploadPage() {
 
       const data = await res.json();
       if (!res.ok) {
-        throw new Error(data.error || 'Failed to import CSV projects');
+        throw new Error(data.error || 'Failed to import projects');
       }
 
-      let successMsg = `Successfully imported ${data.added?.length || parsedRows.length} projects & automatically updated in Excel sheet (.xlsx & .csv)!`;
-      if (data.sheetSynced) {
-        successMsg += ' ✨ Live Google Sheet automatically updated!';
+      if (Array.isArray(data.added)) {
+        syncLocalStorageOnAdded(data.added);
       }
+
+      let successMsg = `Successfully imported ${data.added?.length || parsedRows.length} projects`;
+      if (data.xlsxUpdated && data.csvUpdated) {
+        successMsg += ' & automatically updated Excel sheet (.xlsx & .csv)!';
+      } else if (data.excelWarning) {
+        successMsg += `! (${data.excelWarning})`;
+      } else {
+        successMsg += '!';
+      }
+
+      if (data.sheetSynced) {
+        successMsg += ' Live Catalog Google Sheet automatically updated!';
+      }
+
       setCsvSuccess(successMsg);
       setParsedRows([]);
       setCsvFile(null);
+      if (batchFileInputRef.current) {
+        batchFileInputRef.current.value = '';
+      }
     } catch (err: any) {
       setCsvError(err.message || 'Error uploading projects');
     } finally {
@@ -648,9 +1022,9 @@ export default function UploadPage() {
       if (!res.ok) throw new Error(data.error || 'Failed to save settings');
       setIsWebhookConfigured(Boolean(data.googleSheetWebhookUrl));
       if (syncAll && data.syncResult) {
-        setWebhookSaveMsg(`Saved! ${data.syncResult.message || 'Synced all projects to Google Sheet'}`);
+        setWebhookSaveMsg(data.syncResult.message || 'Synced custom projects to Catalog Google Sheet.');
       } else {
-        setWebhookSaveMsg('Google Sheet Webhook saved! All future uploads will automatically update your Google Sheet.');
+        setWebhookSaveMsg('Catalog Google Sheet Webhook saved! All future uploads will automatically update your Project Catalog Sheet.');
       }
     } catch (err: any) {
       setWebhookSaveMsg(`Error: ${err.message}`);
@@ -659,33 +1033,9 @@ export default function UploadPage() {
     }
   };
 
-  // Copy Google Apps Script code to clipboard
+  // Copy Google Apps Script code to clipboard (exact match to displayed script)
   const handleCopyScript = () => {
-    const scriptCode = `// Google Apps Script for Easitronics Google Sheet Auto-Update
-function doPost(e) {
-  var sheet = SpreadsheetApp.getActiveSpreadsheet().getActiveSheet();
-  var data = JSON.parse(e.postData.contents);
-  var rows = Array.isArray(data) ? data : [data];
-  
-  rows.forEach(function(p) {
-    sheet.appendRow([
-      p.title || '',
-      p.domain || '',
-      p.branch || '',
-      p.type || '',
-      p.price || '',
-      p.description || '',
-      p.imageUrl || 'ADD_IMAGE_LINK',
-      p.demoVideoUrl || 'ADD_VIDEO_LINK',
-      Array.isArray(p.tags) ? p.tags.join(', ') : (p.tags || ''),
-      p.featured ? 'TRUE' : 'FALSE'
-    ]);
-  });
-  
-  return ContentService.createTextOutput(JSON.stringify({ status: 'success', added: rows.length }))
-    .setMimeType(ContentService.MimeType.JSON);
-}`;
-    navigator.clipboard.writeText(scriptCode);
+    navigator.clipboard.writeText(CATALOG_APPS_SCRIPT_CODE);
     setCopiedCode(true);
     setTimeout(() => setCopiedCode(false), 2500);
   };
@@ -707,6 +1057,53 @@ function doPost(e) {
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+  };
+
+  // Download Sample Excel (.xlsx) Template
+  const handleDownloadXlsxTemplate = () => {
+    const sampleRows = [
+      {
+        Title: 'Smart Solar Powered Autonomous Dust Suppression System',
+        Domain: 'IoT',
+        Branch: 'Civil',
+        Type: 'Product',
+        Price: 18500,
+        Description: 'IoT-enabled misting system that monitors PM2.5/PM10.',
+        ImageURL: 'ADD_IMAGE_LINK',
+        DemoVideoURL: 'ADD_VIDEO_LINK',
+        Tags: 'Solar, Dust Suppression, Smart City',
+        Featured: 'TRUE',
+      },
+      {
+        Title: 'Autonomous Pipe Inspection Crawler Robot',
+        Domain: 'Robotics',
+        Branch: 'Mechanical',
+        Type: 'Product',
+        Price: 31000,
+        Description: 'Compact tracked robotic vehicle for drain inspection.',
+        ImageURL: 'ADD_IMAGE_LINK',
+        DemoVideoURL: 'ADD_VIDEO_LINK',
+        Tags: 'Robotics, Inspection, Mechanical',
+        Featured: 'TRUE',
+      },
+      {
+        Title: 'FPGA Radar Signal Processing Engine',
+        Domain: 'Embedded',
+        Branch: 'ECE',
+        Type: 'Prototype',
+        Price: 14999,
+        Description: 'Chirp radar detection with hardware FFT acceleration.',
+        ImageURL: 'ADD_IMAGE_LINK',
+        DemoVideoURL: 'ADD_VIDEO_LINK',
+        Tags: 'FPGA, Radar, VHDL',
+        Featured: 'FALSE',
+      },
+    ];
+    const ws = XLSX.utils.json_to_sheet(sampleRows);
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb, ws, 'Projects');
+    XLSX.writeFile(wb, 'project_catalog_template.xlsx');
   };
 
   // Sync / Refresh with Google Sheet
@@ -718,6 +1115,7 @@ function doPost(e) {
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Failed to sync with Google Sheet');
       setSyncMessage(`Synced successfully! Loaded ${data.totalFromSheet || data.projects?.length} projects from Google Sheets.`);
+      await loadExistingProjects(true);
     } catch (err: any) {
       setSyncMessage(`Sync failed: ${err.message}`);
     } finally {
@@ -743,30 +1141,15 @@ function doPost(e) {
             <span>EasiCart Developer Hub (powered by Easitronics)</span>
           </div>
           <h1 className="text-2xl sm:text-3xl font-black text-[#0f1111] tracking-tight mb-1.5">
-            Developer Project Hub & Components Tracker
+            Developer Project Catalog Hub
           </h1>
           <p className="text-[#565959] text-xs sm:text-sm max-w-3xl">
-            Import project titles directly from your Google Form responses spreadsheet, type project notes and required components, track quantities, and inspect your consolidated Master Shopping List.
+            Add new engineering project titles, batch upload Excel (.xlsx) or CSV catalogs, edit existing catalog entries, and synchronize directly with your Excel spreadsheets and Project Catalog Google Sheet.
           </p>
         </div>
 
         {/* Navigation Tabs */}
         <div className="flex flex-wrap gap-2 pb-4 mb-6">
-          <button
-            onClick={() => setActiveTab('components')}
-            className={`flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs sm:text-sm font-bold transition-all shadow-xs ${
-              activeTab === 'components'
-                ? 'bg-[#ffd814] text-[#0f1111] border border-[#fcd200]'
-                : 'bg-white text-[#565959] hover:text-[#0f1111] border border-[#d5d9d9]'
-            }`}
-          >
-            <Cpu className="w-4 h-4 text-[#007185]" />
-            <span>Components & Note Forms</span>
-            <span className="text-[10px] px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-800 border border-emerald-200 font-bold">
-              Form Linked
-            </span>
-          </button>
-
           <button
             onClick={() => setActiveTab('form')}
             className={`flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs sm:text-sm font-bold transition-all shadow-xs ${
@@ -788,7 +1171,7 @@ function doPost(e) {
             }`}
           >
             <UploadCloud className="w-4 h-4" />
-            <span>Batch Upload (CSV)</span>
+            <span>Batch Upload (CSV / Excel)</span>
           </button>
 
           <button
@@ -821,19 +1204,12 @@ function doPost(e) {
           </button>
         </div>
 
-        {/* TAB 0: Project Components & Client Brief Tracker */}
-        {activeTab === 'components' && (
-          <div className="space-y-6">
-            <ProjectComponentsManager catalogProjects={existingProjects} />
-          </div>
-        )}
-
         {/* TAB 1: Single Project Form */}
         {activeTab === 'form' && (
           <div className="bg-slate-900 border border-slate-800 rounded-2xl p-6 sm:p-8 shadow-md">
             <h2 className="text-lg font-bold text-white mb-1">Add a New Project</h2>
             <p className="text-xs text-slate-400 mb-6">
-              Fill in the project details. Newly added projects will appear immediately across the catalog and can be exported to your Google Sheet.
+              Fill in the project details. Newly added projects appear immediately in the catalog and sync to your local Excel (.xlsx / .csv) and Catalog Google Sheet.
             </p>
 
             {formSuccess && (
@@ -1072,24 +1448,35 @@ function doPost(e) {
           </div>
         )}
 
-        {/* TAB 2: Batch CSV Upload */}
+        {/* TAB 2: Batch CSV / Excel (.xlsx) Upload */}
         {activeTab === 'csv' && (
           <div className="bg-slate-900 border border-slate-800 rounded-2xl p-6 sm:p-8 shadow-md">
             <div className="flex flex-wrap items-center justify-between gap-4 mb-6">
               <div>
-                <h2 className="text-lg font-bold text-white mb-1">Batch Upload via CSV</h2>
+                <h2 className="text-lg font-bold text-white mb-1">Batch Upload via Excel (.xlsx) or CSV</h2>
                 <p className="text-xs text-slate-400">
-                  Upload multiple projects at once using a comma-separated CSV file.
+                  Upload multiple projects at once using a Microsoft Excel (.xlsx / .xls) or CSV (.csv) spreadsheet.
                 </p>
               </div>
 
-              <button
-                onClick={handleDownloadTemplate}
-                className="flex items-center gap-2 px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-bold transition-all"
-              >
-                <Download className="w-3.5 h-3.5" />
-                <span>Download CSV Template</span>
-              </button>
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={handleDownloadXlsxTemplate}
+                  className="flex items-center gap-2 px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold transition-all"
+                >
+                  <FileSpreadsheet className="w-3.5 h-3.5" />
+                  <span>Download Excel Template (.xlsx)</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleDownloadTemplate}
+                  className="flex items-center gap-2 px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-bold transition-all"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>Download CSV Template</span>
+                </button>
+              </div>
             </div>
 
             {csvSuccess && (
@@ -1110,22 +1497,23 @@ function doPost(e) {
             {/* File Drop Area */}
             <div className="border-2 border-dashed border-slate-700 hover:border-amber-400/80 rounded-2xl p-8 text-center transition-colors mb-6 bg-slate-950/50">
               <UploadCloud className="w-10 h-10 text-amber-400 mx-auto mb-3" />
-              <p className="text-sm font-bold text-white mb-1">Select or drag your CSV file here</p>
+              <p className="text-sm font-bold text-white mb-1">Select your Excel (.xlsx / .xls) or CSV file here</p>
               <p className="text-xs text-slate-500 mb-4">
-                Supported columns: Title, Domain, Branch, Type, Price, Description, Tags, Featured
+                Supported columns: Title, Domain, Branch, Type, Price, Description, DemoVideoURL, Tags, Featured
               </p>
               <input
+                ref={batchFileInputRef}
                 type="file"
-                accept=".csv"
-                id="csvInput"
-                onChange={handleCsvFileChange}
+                accept=".csv,.xlsx,.xls"
+                id="batchFileInput"
+                onChange={handleBatchFileChange}
                 className="hidden"
               />
               <label
-                htmlFor="csvInput"
+                htmlFor="batchFileInput"
                 className="inline-flex items-center gap-2 px-4 py-2 bg-amber-400 hover:bg-amber-500 text-slate-950 font-bold rounded-xl text-xs cursor-pointer transition-colors"
               >
-                <span>Choose CSV File</span>
+                <span>Choose Excel / CSV File</span>
               </label>
               {csvFile && (
                 <p className="text-xs text-amber-300 mt-3 font-semibold">
@@ -1160,6 +1548,7 @@ function doPost(e) {
                         <th className="px-3 py-2">Domain</th>
                         <th className="px-3 py-2">Type</th>
                         <th className="px-3 py-2">Price (₹)</th>
+                        <th className="px-3 py-2">Featured</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-800/60">
@@ -1171,6 +1560,7 @@ function doPost(e) {
                           <td className="px-3 py-2">{row.domain}</td>
                           <td className="px-3 py-2">{row.type}</td>
                           <td className="px-3 py-2 font-mono text-amber-300">₹{row.price.toLocaleString('en-IN')}</td>
+                          <td className="px-3 py-2">{row.featured ? 'TRUE' : 'FALSE'}</td>
                         </tr>
                       ))}
                     </tbody>
@@ -1194,7 +1584,7 @@ function doPost(e) {
                   </span>
                 </div>
                 <p className="text-xs text-slate-400">
-                  Search and edit existing projects from your Excel sheets or catalog. Updated costs, titles, domains, and branches are <strong>automatically synced to project_catalog_data.xlsx & .csv</strong> on the server!
+                  Search and edit existing projects from your Excel sheets or catalog. Updated costs, titles, domains, and branches are <strong>automatically synced to project_catalog_data.xlsx & .csv</strong> on the server.
                 </p>
               </div>
 
@@ -1239,10 +1629,68 @@ function doPost(e) {
               </div>
             )}
 
+            {/* Project List Quick View Pills: All / Duplicates / Similar */}
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setTitleMatchFilter('all');
+                  setCurrentPage(1);
+                }}
+                className={`px-3.5 py-2 rounded-xl text-xs font-bold border transition-all flex items-center gap-1.5 ${
+                  titleMatchFilter === 'all'
+                    ? 'bg-amber-400 text-slate-950 border-amber-300 shadow-sm'
+                    : 'bg-slate-950 text-slate-300 border-slate-800 hover:border-slate-700'
+                }`}
+              >
+                <span>All Titles</span>
+                <span className="text-[10px] px-1.5 py-0.5 rounded bg-black/20 font-mono">
+                  {existingProjects.length}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setTitleMatchFilter('duplicates');
+                  setCurrentPage(1);
+                }}
+                className={`px-3.5 py-2 rounded-xl text-xs font-bold border transition-all flex items-center gap-1.5 ${
+                  titleMatchFilter === 'duplicates'
+                    ? 'bg-rose-500 text-white border-rose-400 shadow-sm'
+                    : 'bg-slate-950 text-rose-300 border-rose-900/60 hover:border-rose-700'
+                }`}
+              >
+                <CopyCheck className="w-3.5 h-3.5" />
+                <span>Duplicate Titles</span>
+                <span className="text-[10px] px-1.5 py-0.5 rounded bg-black/25 font-mono">
+                  {titleAnalysis.duplicateIds.size}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setTitleMatchFilter('similar');
+                  setCurrentPage(1);
+                }}
+                className={`px-3.5 py-2 rounded-xl text-xs font-bold border transition-all flex items-center gap-1.5 ${
+                  titleMatchFilter === 'similar'
+                    ? 'bg-violet-500 text-white border-violet-400 shadow-sm'
+                    : 'bg-slate-950 text-violet-300 border-violet-900/60 hover:border-violet-700'
+                }`}
+              >
+                <AlertTriangle className="w-3.5 h-3.5" />
+                <span>Similar Titles</span>
+                <span className="text-[10px] px-1.5 py-0.5 rounded bg-black/25 font-mono">
+                  {titleAnalysis.similarIds.size}
+                </span>
+              </button>
+            </div>
+
             {/* Search & Filter Toolbar */}
             <div className="bg-slate-950 p-4 rounded-xl border border-slate-800 space-y-3">
-              <div className="flex flex-col md:flex-row items-stretch md:items-center gap-2.5">
-                {/* Search Input */}
+              <div className="flex flex-col lg:flex-row items-stretch lg:items-center gap-2.5">
                 <div className="relative flex-1">
                   <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
                   <input
@@ -1269,8 +1717,25 @@ function doPost(e) {
                   )}
                 </div>
 
-                {/* Domain Filter */}
-                <div className="w-full md:w-44">
+                <div className="w-full lg:w-40">
+                  <select
+                    value={editPriceFilter}
+                    onChange={(e) => {
+                      setEditPriceFilter(e.target.value);
+                      setCurrentPage(1);
+                    }}
+                    className="w-full px-3 py-2.5 bg-slate-900 border border-slate-700 rounded-xl text-xs text-white outline-none cursor-pointer focus:border-amber-400"
+                    aria-label="Filter by budget"
+                  >
+                    {EDIT_PRICE_OPTIONS.map((opt) => (
+                      <option key={opt.id} value={opt.id}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="w-full lg:w-40">
                   <select
                     value={editDomainFilter}
                     onChange={(e) => {
@@ -1288,8 +1753,7 @@ function doPost(e) {
                   </select>
                 </div>
 
-                {/* Branch Filter */}
-                <div className="w-full md:w-40">
+                <div className="w-full lg:w-36">
                   <select
                     value={editBranchFilter}
                     onChange={(e) => {
@@ -1306,27 +1770,46 @@ function doPost(e) {
                     ))}
                   </select>
                 </div>
+
+                <div className="w-full lg:w-48 flex items-center gap-1.5 bg-slate-900 border border-slate-700 rounded-xl px-2.5">
+                  <ArrowUpDown className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                  <select
+                    value={editSortBy}
+                    onChange={(e) => {
+                      setEditSortBy(e.target.value as any);
+                      setCurrentPage(1);
+                    }}
+                    className="w-full py-2.5 bg-transparent text-xs text-white outline-none cursor-pointer"
+                    aria-label="Sort project list"
+                  >
+                    <option value="recent" className="bg-slate-900">Last In First (Newest)</option>
+                    <option value="price-asc" className="bg-slate-900">Price: Low to High</option>
+                    <option value="price-desc" className="bg-slate-900">Price: High to Low</option>
+                    <option value="title-asc" className="bg-slate-900">Title: A to Z</option>
+                  </select>
+                </div>
               </div>
 
-              {/* Status Bar */}
               <div className="flex flex-wrap items-center justify-between text-xs text-slate-400 pt-1">
                 <div>
                   Showing <span className="text-amber-400 font-bold">{filteredExisting.length}</span> matching titles{' '}
                   <span className="text-slate-600">({existingProjects.length} total in catalog)</span>
                 </div>
 
-                {(editSearch || editDomainFilter !== 'All' || editBranchFilter !== 'All') && (
+                {(editSearch || editDomainFilter !== 'All' || editBranchFilter !== 'All' || editPriceFilter !== 'all' || titleMatchFilter !== 'all') && (
                   <button
                     type="button"
                     onClick={() => {
                       setEditSearch('');
                       setEditDomainFilter('All');
                       setEditBranchFilter('All');
+                      setEditPriceFilter('all');
+                      setTitleMatchFilter('all');
                       setCurrentPage(1);
                     }}
                     className="text-amber-400 hover:text-amber-300 font-semibold underline text-xs"
                   >
-                    Reset Search Filters
+                    Reset All Filters
                   </button>
                 )}
               </div>
@@ -1362,6 +1845,8 @@ function doPost(e) {
                     <tbody className="divide-y divide-slate-800/60">
                       {paginatedProjects.map((project, idx) => {
                         const serialNum = (currentPage - 1) * pageSize + idx + 1;
+                        const dupCount = titleAnalysis.duplicateCountsById.get(project.id) || 0;
+                        const similarMatches = titleAnalysis.similarMatchesById.get(project.id) || [];
                         return (
                           <tr
                             key={project.id}
@@ -1374,6 +1859,42 @@ function doPost(e) {
                               <div className="font-semibold text-white group-hover:text-amber-300 transition-colors leading-snug">
                                 {project.title}
                               </div>
+                              {(dupCount > 1 || similarMatches.length > 0) && (
+                                <div className="flex flex-wrap items-center gap-1.5 mt-1">
+                                  {dupCount > 1 && (
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setTitleMatchFilter('duplicates');
+                                        setEditSearch(project.title);
+                                        setCurrentPage(1);
+                                      }}
+                                      className="inline-flex items-center gap-1 text-[10px] font-bold px-1.5 py-0.5 rounded bg-rose-950/90 text-rose-300 border border-rose-700/80 hover:bg-rose-900 transition-colors"
+                                      title="Click to show all duplicate copies of this title"
+                                    >
+                                      <CopyCheck className="w-2.5 h-2.5" />
+                                      <span>Duplicate ({dupCount}x)</span>
+                                    </button>
+                                  )}
+                                  {similarMatches.length > 0 && (
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setTitleMatchFilter('similar');
+                                        setEditSearch('');
+                                        setCurrentPage(1);
+                                      }}
+                                      className="inline-flex items-center gap-1 text-[10px] font-semibold px-1.5 py-0.5 rounded bg-violet-950/90 text-violet-300 border border-violet-700/80 hover:bg-violet-900 transition-colors max-w-xs truncate"
+                                      title={`Similar to: ${similarMatches[0].project.title}`}
+                                    >
+                                      <AlertTriangle className="w-2.5 h-2.5 shrink-0" />
+                                      <span className="truncate">
+                                        Similar ({similarMatches[0].score}%): {similarMatches[0].project.title}
+                                      </span>
+                                    </button>
+                                  )}
+                                </div>
+                              )}
                               <div className="text-[11px] text-slate-500 line-clamp-1 mt-0.5">
                                 {project.description}
                               </div>
@@ -1551,7 +2072,7 @@ function doPost(e) {
                 </span>
               </div>
               <p className="text-xs text-slate-400">
-                Whenever you add a project or upload a CSV, your catalog data is <strong>automatically updated in your Excel sheet</strong> (.xlsx & .csv) and automatically pushed to your live Google Sheet.
+                Whenever you add, edit, or batch-upload projects, your catalog data is <strong>automatically updated in your Excel files</strong> (.xlsx & .csv) and pushed exclusively to your <strong>Project Catalog Google Sheet</strong>.
               </p>
             </div>
 
@@ -1571,7 +2092,6 @@ function doPost(e) {
 
             {/* Grid of Cards */}
             <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
-              
               {/* Card 1: Local Microsoft Excel File Auto-Update */}
               <div className="bg-slate-950 border border-emerald-500/30 rounded-xl p-5 flex flex-col justify-between">
                 <div>
@@ -1580,17 +2100,17 @@ function doPost(e) {
                       Excel Auto-Update
                     </span>
                     <span className="text-[9px] font-bold px-2 py-0.5 rounded-full bg-emerald-950 text-emerald-300 border border-emerald-800">
-                      Always Active ✅
+                      Always Active
                     </span>
                   </div>
 
                   <h3 className="font-bold text-white text-base mb-1.5 flex items-center gap-2">
                     <FileSpreadsheet className="w-4 h-4 text-emerald-400" />
-                    <span>Microsoft Excel & CSV Files</span>
+                    <span>One Unified Excel Sheet (.xlsx)</span>
                   </h3>
-                  
+
                   <p className="text-xs text-slate-400 mb-4 leading-relaxed">
-                    Whenever you upload any project, both <strong>project_catalog_data.xlsx</strong> and <strong>project_catalog_data.csv</strong> on the server are automatically updated in real-time.
+                    All catalog projects are combined into one unified Excel sheet (<strong>project_catalog_data.xlsx</strong>, single <em>Projects</em> tab). Whenever you add, edit, or delete any title, it updates automatically with newest entries appended at the bottom.
                   </p>
                 </div>
 
@@ -1600,14 +2120,14 @@ function doPost(e) {
                     className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-xs transition-all shadow-sm"
                   >
                     <Download className="w-3.5 h-3.5" />
-                    <span>Download Excel (.xlsx)</span>
+                    <span>Download Unified Excel (.xlsx)</span>
                   </a>
                   <a
                     href="/api/projects?export=csv"
                     className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold border border-slate-700 transition-colors"
                   >
                     <Download className="w-3.5 h-3.5" />
-                    <span>Download CSV (.csv)</span>
+                    <span>CSV Backup (.csv)</span>
                   </a>
                 </div>
               </div>
@@ -1625,7 +2145,7 @@ function doPost(e) {
                       rel="noopener noreferrer"
                       className="text-[10px] font-bold text-teal-400 hover:text-teal-300 flex items-center gap-1"
                     >
-                      <span>Open Live Sheet</span>
+                      <span>Open Catalog Sheet</span>
                       <ExternalLink className="w-2.5 h-2.5" />
                     </a>
                   </div>
@@ -1634,9 +2154,9 @@ function doPost(e) {
                     <Table className="w-4 h-4 text-amber-400" />
                     <span>Pull Live Rows from Google Sheet</span>
                   </h3>
-                  
+
                   <p className="text-xs text-slate-400 mb-4 leading-relaxed">
-                    If you edited or added rows directly inside your Google Sheet, click below to re-fetch the sheet live and clear the website cache.
+                    If you edited or added rows directly inside your Project Catalog Google Sheet, click below to re-fetch the sheet live and clear the website cache.
                   </p>
                 </div>
 
@@ -1651,7 +2171,6 @@ function doPost(e) {
                   </button>
                 </div>
               </div>
-
             </div>
 
             {/* Card 3: Live Google Sheet Webhook Auto-Update Setup */}
@@ -1660,20 +2179,22 @@ function doPost(e) {
                 <div className="flex items-center gap-2">
                   <Sparkles className="w-4 h-4 text-amber-400" />
                   <h3 className="font-bold text-white text-sm">
-                    Direct Google Sheet Auto-Update (Apps Script Webhook)
+                    Direct Catalog Google Sheet Auto-Update (Apps Script Webhook)
                   </h3>
                 </div>
-                <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${
-                  isWebhookConfigured 
-                    ? 'bg-emerald-950 text-emerald-300 border border-emerald-800' 
-                    : 'bg-amber-950 text-amber-300 border border-amber-800'
-                }`}>
-                  {isWebhookConfigured ? 'Auto-Update Connected ✅' : 'Optional Cloud Webhook'}
+                <span
+                  className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${
+                    isWebhookConfigured
+                      ? 'bg-emerald-950 text-emerald-300 border border-emerald-800'
+                      : 'bg-amber-950 text-amber-300 border border-amber-800'
+                  }`}
+                >
+                  {isWebhookConfigured ? 'Catalog Webhook Connected' : 'Optional Cloud Webhook'}
                 </span>
               </div>
 
               <p className="text-xs text-slate-400 mb-4 leading-relaxed">
-                Connect your Google Sheet via a Google Apps Script Webhook so that every time a project is uploaded on Easitronics, a new row is <strong>automatically inserted into your online Google Sheet</strong> without any manual import!
+                Deploy the Apps Script below strictly inside your <strong>Project Catalog Google Sheet</strong> (not any separate Google Form sheet) so every new or edited catalog project syncs only to your catalog spreadsheet.
               </p>
 
               {/* Webhook Input Field */}
@@ -1698,7 +2219,7 @@ function doPost(e) {
                     disabled={savingWebhook}
                     className="px-4 py-2.5 bg-slate-800 hover:bg-slate-700 text-white font-bold rounded-xl text-xs border border-slate-700 transition-all disabled:opacity-50"
                   >
-                    Sync All to Google Sheet
+                    Sync Custom Titles to Sheet
                   </button>
                 )}
               </div>
@@ -1706,88 +2227,27 @@ function doPost(e) {
               {/* Step-by-Step 30-Second Setup Guide */}
               <details className="mt-4 pt-3 border-t border-slate-900 group">
                 <summary className="text-xs text-amber-400 hover:text-amber-300 font-semibold cursor-pointer">
-                  ▶ How to set up Google Sheet Auto-Update in 30 seconds
+                  ▶ How to set up Project Catalog Google Sheet Auto-Update in 30 seconds
                 </summary>
                 <div className="mt-3 space-y-2.5 text-xs text-slate-300 bg-slate-900/70 p-4 rounded-xl border border-slate-800">
-                  <p>1. Open your <a href={GOOGLE_SHEET_VIEW_URL} target="_blank" rel="noopener noreferrer" className="text-teal-400 underline font-bold">Google Sheet</a>.</p>
+                  <p>
+                    1. Open your{' '}
+                    <a
+                      href={GOOGLE_SHEET_VIEW_URL}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="text-teal-400 underline font-bold"
+                    >
+                      Project Catalog Google Sheet
+                    </a>
+                    .
+                  </p>
                   <p>2. In the top menu, click <strong>Extensions &gt; Apps Script</strong>.</p>
                   <p>3. Delete any default code and paste the script below:</p>
-                  
+
                   <div className="relative my-2">
                     <pre className="p-3 bg-slate-950 border border-slate-800 rounded-lg text-[11px] text-slate-300 font-mono overflow-x-auto">
-{`function doPost(e) {
-  var sheet = SpreadsheetApp.getActiveSpreadsheet().getActiveSheet();
-  var data = JSON.parse(e.postData.contents);
-  
-  // 1. Handle Updating Existing Project Row
-  if (data.action === 'update' && data.project) {
-    var p = data.project;
-    var targetTitle = (data.originalTitle || p.title || '').toString().trim().toLowerCase();
-    var lastRow = sheet.getLastRow();
-    if (lastRow > 1) {
-      var titles = sheet.getRange(2, 1, lastRow - 1, 1).getValues();
-      for (var i = 0; i < titles.length; i++) {
-        var rowTitle = (titles[i][0] || '').toString().trim().toLowerCase();
-        if (rowTitle === targetTitle) {
-          var rowIndex = i + 2;
-          sheet.getRange(rowIndex, 1, 1, 10).setValues([[
-            p.title || '',
-            p.domain || '',
-            p.branch || '',
-            p.type || '',
-            p.price || '',
-            p.description || '',
-            p.imageUrl || 'ADD_IMAGE_LINK',
-            p.demoVideoUrl || 'ADD_VIDEO_LINK',
-            Array.isArray(p.tags) ? p.tags.join(', ') : (p.tags || ''),
-            p.featured ? 'TRUE' : 'FALSE'
-          ]]);
-          return ContentService.createTextOutput(JSON.stringify({ status: 'success', action: 'updated', row: rowIndex }))
-            .setMimeType(ContentService.MimeType.JSON);
-        }
-      }
-    }
-  }
-
-  // 2. Handle Deleting Project Row
-  if (data.action === 'delete') {
-    var targetTitle = (data.title || '').toString().trim().toLowerCase();
-    var lastRow = sheet.getLastRow();
-    if (lastRow > 1) {
-      var titles = sheet.getRange(2, 1, lastRow - 1, 1).getValues();
-      for (var i = 0; i < titles.length; i++) {
-        var rowTitle = (titles[i][0] || '').toString().trim().toLowerCase();
-        if (rowTitle === targetTitle) {
-          sheet.deleteRow(i + 2);
-          return ContentService.createTextOutput(JSON.stringify({ status: 'success', action: 'deleted', row: i + 2 }))
-            .setMimeType(ContentService.MimeType.JSON);
-        }
-      }
-    }
-  }
-
-  // 3. Handle Appending New Project Rows
-  var rows = Array.isArray(data) ? data : (data.projects || [data]);
-  rows.forEach(function(p) {
-    if (p && p.title) {
-      sheet.appendRow([
-        p.title || '',
-        p.domain || '',
-        p.branch || '',
-        p.type || '',
-        p.price || '',
-        p.description || '',
-        p.imageUrl || 'ADD_IMAGE_LINK',
-        p.demoVideoUrl || 'ADD_VIDEO_LINK',
-        Array.isArray(p.tags) ? p.tags.join(', ') : (p.tags || ''),
-        p.featured ? 'TRUE' : 'FALSE'
-      ]);
-    }
-  });
-  
-  return ContentService.createTextOutput(JSON.stringify({ status: 'success', action: 'appended' }))
-    .setMimeType(ContentService.MimeType.JSON);
-}`}
+                      {CATALOG_APPS_SCRIPT_CODE}
                     </pre>
                     <button
                       type="button"
@@ -1801,10 +2261,7 @@ function doPost(e) {
 
                   <p>4. Click <strong>Deploy &gt; New deployment</strong>, select type <strong>Web app</strong>.</p>
                   <p>5. Under <em>Execute as</em> choose <strong>Me</strong>, and under <em>Who has access</em> choose <strong>Anyone</strong>.</p>
-                  <p>6. Click <strong>Deploy</strong>, copy the generated Web app URL, and paste it into the box above!</p>
-                  <p className="text-emerald-400 font-semibold mt-1">
-                    🎉 Once connected, every project you upload automatically adds a row to your Google Sheet instantly!
-                  </p>
+                  <p>6. Click <strong>Deploy</strong>, copy the generated Web app URL, and paste it into the box above.</p>
                 </div>
               </details>
             </div>
@@ -1874,7 +2331,6 @@ function doPost(e) {
 
               {/* Branch Multi-Select & Domain Multi-Select */}
               <div className="space-y-4">
-                {/* Branch Multi-Select */}
                 <div>
                   <div className="flex items-center justify-between mb-1.5">
                     <label className="block text-xs font-bold text-slate-300 uppercase tracking-wider">
@@ -1928,7 +2384,6 @@ function doPost(e) {
                   )}
                 </div>
 
-                {/* Domain Multi-Select */}
                 <div>
                   <div className="flex items-center justify-between mb-1.5">
                     <label className="block text-xs font-bold text-slate-300 uppercase tracking-wider">
@@ -1982,7 +2437,6 @@ function doPost(e) {
                   )}
                 </div>
 
-                {/* Project Type */}
                 <div>
                   <label className="block text-xs font-bold text-slate-300 uppercase tracking-wider mb-1.5">
                     Project Type
@@ -2078,7 +2532,6 @@ function doPost(e) {
 
               {/* Modal Footer Controls */}
               <div className="pt-4 border-t border-slate-800 flex flex-wrap items-center justify-between gap-2.5">
-                {/* Delete Project Option (Requested by user) */}
                 <button
                   type="button"
                   onClick={() => handleDeleteProject(editingProject.id, editingProject.title)}
@@ -2117,4 +2570,3 @@ function doPost(e) {
     </div>
   );
 }
-

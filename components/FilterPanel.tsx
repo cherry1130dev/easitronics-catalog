@@ -18,6 +18,7 @@ const ALL_DOMAINS = ['IoT', 'Embedded', 'Robotics', 'Machine Learning', 'Simulat
 
 const PRICE_BRACKETS = [
   { id: 'all', label: 'All Prices', min: 0, max: 100000 },
+  { id: 'under-5k', label: 'Under ₹5,000', min: 0, max: 5000 },
   { id: 'under-10k', label: 'Under ₹10,000', min: 0, max: 10000 },
   { id: '10k-15k', label: '₹10,000 - ₹15,000', min: 10000, max: 15000 },
   { id: '15k-20k', label: '₹15,000 - ₹20,000', min: 15000, max: 20000 },

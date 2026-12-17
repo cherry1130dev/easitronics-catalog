@@ -20,6 +20,8 @@ interface ProjectDetailPageProps {
   };
 }
 
+export const dynamic = 'force-dynamic';
+
 export async function generateMetadata({ params }: ProjectDetailPageProps) {
   const { projects } = await getProjects();
   const project = projects.find((p) => p.id === params.id);

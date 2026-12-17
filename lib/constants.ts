@@ -4,16 +4,6 @@ export const GOOGLE_SHEET_CSV_URL =
 export const GOOGLE_SHEET_VIEW_URL =
   'https://docs.google.com/spreadsheets/d/1O0LbClLHpuz0hGzSm-2Uja1znJZnKAx3-B7kyIvyKSc/edit?usp=sharing';
 
-export const GOOGLE_FORM_RESPONSES_SHEET_URL =
-  'https://docs.google.com/spreadsheets/d/1N-Y7BH0Cf3rgC3LEy2tYlRBHm46nLB3RcABcgrt3YlQ/edit?usp=sharing';
-
-export const GOOGLE_FORM_RESPONSES_CSV_URL =
-  'https://docs.google.com/spreadsheets/d/1N-Y7BH0Cf3rgC3LEy2tYlRBHm46nLB3RcABcgrt3YlQ/gviz/tq?tqx=out:csv&sheet=' +
-  encodeURIComponent('Contact Information vsm 2026/27');
-
-export const GOOGLE_FORM_RESPONSES_FALLBACK_CSV_URL =
-  'https://docs.google.com/spreadsheets/d/1N-Y7BH0Cf3rgC3LEy2tYlRBHm46nLB3RcABcgrt3YlQ/export?format=csv';
-
 export const EASITRONICS = {
   name: 'EasiCart',
   brandName: 'EasiCart',

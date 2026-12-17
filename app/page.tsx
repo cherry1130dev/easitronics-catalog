@@ -61,14 +61,23 @@ function CatalogContent() {
 
       if (data.projects) {
         let projects: Project[] = data.projects;
+        const normalizeTitleClient = (t: string) =>
+          (t || '').replace(/\[cite:\s*\d+\]/gi, '').replace(/\s+/g, ' ').trim().toLowerCase();
+
+        let delSet = new Set<string>();
         try {
           const storedDel = localStorage.getItem('easitronics_deleted_projects');
           if (storedDel) {
             const delArr: string[] = JSON.parse(storedDel);
-            const delSet = new Set(delArr.map((k) => String(k).toLowerCase().trim()));
-            projects = projects.filter(
-              (p) => !delSet.has(p.id.toLowerCase()) && !delSet.has(p.title.toLowerCase().trim())
-            );
+            delSet = new Set(delArr.map((k) => String(k).toLowerCase().trim()));
+            projects = projects.filter((p) => {
+              const idKey = p.id.toLowerCase();
+              const titleKey = normalizeTitleClient(p.title);
+              if (delSet.has(idKey)) return false;
+              if (delSet.has(`row:${idKey}:${titleKey}`)) return false;
+              if (p.source !== 'custom' && delSet.has(titleKey)) return false;
+              return true;
+            });
           }
         } catch (_) {}
 
@@ -77,25 +86,44 @@ function CatalogContent() {
           if (stored) {
             const overridesObj = JSON.parse(stored);
             projects = projects.map((p) => {
-              const override = overridesObj[p.id] || (p.title ? overridesObj[p.title] : null);
-              if (override) {
-                return { ...p, ...override, isEdited: true };
+              const override = overridesObj[p.id];
+              if (!override) return p;
+
+              const normPTitle = normalizeTitleClient(p.title);
+              const matchesKnown = Array.isArray(override.knownTitles) && override.knownTitles.length > 0
+                ? override.knownTitles.some((kt: string) => normalizeTitleClient(kt) === normPTitle)
+                : !override.originalTitle || normalizeTitleClient(override.originalTitle) === normPTitle;
+
+              if (matchesKnown) {
+                const { originalTitle: _ot, originalId: _oi, knownTitles: _kt, ...clean } = override;
+                return { ...p, ...clean, id: p.id, source: p.source, isEdited: true };
               }
               return p;
             });
           }
         } catch (_) {}
 
-        // Merge client-side localStorage custom projects
+        // Merge client-side localStorage custom projects (respecting deletions)
         try {
           const storedCustom = localStorage.getItem('easitronics_custom_projects');
           if (storedCustom) {
             const customArr: Project[] = JSON.parse(storedCustom);
             const existingIds = new Set(projects.map((p) => p.id));
-            const existingTitles = new Set(projects.map((p) => p.title.toLowerCase().trim()));
-            const missingCustom = customArr.filter(
-              (cp) => !existingIds.has(cp.id) && !existingTitles.has(cp.title.toLowerCase().trim())
-            );
+            const existingTitles = new Set(projects.map((p) => normalizeTitleClient(p.title)));
+            const maxExistingOrder = projects.reduce((m, p) => Math.max(m, p.orderIndex || 0), 0);
+            const missingCustom = customArr
+              .filter(
+                (cp) =>
+                  cp &&
+                  cp.title &&
+                  !delSet.has(cp.id.toLowerCase()) &&
+                  !existingIds.has(cp.id) &&
+                  !existingTitles.has(normalizeTitleClient(cp.title))
+              )
+              .map((cp, idx, arr) => ({
+                ...cp,
+                orderIndex: cp.orderIndex || maxExistingOrder + (arr.length - idx),
+              }));
             projects = [...missingCustom, ...projects];
           }
         } catch (_) {}
@@ -355,7 +383,9 @@ function CatalogContent() {
     if (filters.priceBracket && filters.priceBracket !== 'all') {
       chips.push({
         label:
-          filters.priceBracket === 'under-10k'
+          filters.priceBracket === 'under-5k'
+            ? 'Under ₹5,000'
+            : filters.priceBracket === 'under-10k'
             ? 'Under ₹10,000'
             : filters.priceBracket === '10k-15k'
             ? '₹10,000 - ₹15,000'
