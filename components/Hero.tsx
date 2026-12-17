@@ -58,6 +58,13 @@ export default function Hero({
           </button>
           <button
             type="button"
+            onClick={() => onQuickFilter('branch', 'VLSI')}
+            className="whitespace-nowrap px-3 py-1.5 rounded-full bg-white/10 hover:bg-white/20 border border-white/20 hover:border-amber-400 text-white font-medium transition-all shrink-0 active:scale-95 cursor-pointer"
+          >
+            🧩 VLSI
+          </button>
+          <button
+            type="button"
             onClick={() => onQuickFilter('domain', 'IoT')}
             className="whitespace-nowrap px-3 py-1.5 rounded-full bg-white/10 hover:bg-white/20 border border-white/20 hover:border-amber-400 text-white font-medium transition-all shrink-0 active:scale-95 cursor-pointer"
           >

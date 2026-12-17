@@ -1,5 +1,233 @@
 [
   {
+    "title": "Design and RTL Simulation of Low-Power 32-Bit RISC-V Pipelined Processor Using Verilog HDL",
+    "domain": "Simulation",
+    "branch": "VLSI",
+    "type": "Prototype",
+    "price": 14999,
+    "description": "5-stage pipelined RV32I processor architecture with hazard detection, data forwarding, and clock-gating optimization verified via RTL simulation and FPGA synthesis reports.",
+    "tags": [
+      "VLSI",
+      "RISC-V",
+      "Verilog",
+      "RTL Simulation",
+      "Low Power"
+    ],
+    "featured": true,
+    "id": "custom-1797528608084-11-c24i",
+    "source": "custom",
+    "orderIndex": 1797528608091
+  },
+  {
+    "title": "High-Speed Systolic Array Matrix Multiplier Core for Edge AI Accelerators Using SystemVerilog",
+    "domain": "Simulation",
+    "branch": "VLSI",
+    "type": "Prototype",
+    "price": 13999,
+    "description": "Parameterized 8x8 MAC systolic array engine designed for convolution and neural network inference acceleration with timing, area, and power simulation analysis.",
+    "tags": [
+      "VLSI",
+      "SystemVerilog",
+      "AI Accelerator",
+      "Systolic Array",
+      "Simulation"
+    ],
+    "featured": true,
+    "id": "custom-1797528608084-10-93jo",
+    "source": "custom",
+    "orderIndex": 1797528608090
+  },
+  {
+    "title": "2D Mesh Network-on-Chip (NoC) Router Architecture with XY Routing Simulation",
+    "domain": "Simulation",
+    "branch": "VLSI",
+    "type": "Prototype",
+    "price": 13499,
+    "description": "5-port wormhole-switched NoC router with virtual channels, round-robin arbitration, and deadlock-free XY routing simulated under synthetic hotspot and uniform traffic patterns.",
+    "tags": [
+      "VLSI",
+      "Network-on-Chip",
+      "NoC Router",
+      "Wormhole Routing",
+      "Verilog"
+    ],
+    "featured": true,
+    "id": "custom-1797528608084-9-1rl4",
+    "source": "custom",
+    "orderIndex": 1797528608089
+  },
+  {
+    "title": "Low-Power 6T/8T FinFET SRAM Cell Array Design and Stability Simulation at 22nm Node",
+    "domain": "Simulation",
+    "branch": "VLSI",
+    "type": "Prototype",
+    "price": 12999,
+    "description": "Transistor-level schematic and Monte Carlo simulation comparing read/write Static Noise Margin (SNM), leakage current, and access delay across 6T and 8T FinFET SRAM architectures.",
+    "tags": [
+      "VLSI",
+      "FinFET",
+      "SRAM",
+      "CMOS Simulation",
+      "Low Power"
+    ],
+    "featured": false,
+    "id": "custom-1797528608084-8-ooek",
+    "source": "custom",
+    "orderIndex": 1797528608088
+  },
+  {
+    "title": "Hardware Implementation and Simulation of 128-Bit AES Encryption Core for IoT Security",
+    "domain": "Simulation",
+    "branch": "VLSI",
+    "type": "Prototype",
+    "price": 12499,
+    "description": "Pipelined AES-128 cipher and key-expansion RTL architecture featuring composite-field S-Box optimization, verified against NIST test vectors with throughput and gate-count simulation metrics.",
+    "tags": [
+      "VLSI",
+      "AES-128",
+      "Cryptography",
+      "Verilog",
+      "Security"
+    ],
+    "featured": true,
+    "id": "custom-1797528608084-7-0lzj",
+    "source": "custom",
+    "orderIndex": 1797528608087
+  },
+  {
+    "title": "AMBA APB-to-I2C and SPI Multi-Protocol Bridge Controller Design and UVM-Style Verification",
+    "domain": "Simulation",
+    "branch": "VLSI",
+    "type": "Prototype",
+    "price": 11999,
+    "description": "SoC peripheral bridge interfacing an AMBA APB bus with configurable SPI and I2C serial masters, complete with protocol assertions and functional coverage simulation.",
+    "tags": [
+      "VLSI",
+      "AMBA APB",
+      "SPI",
+      "I2C",
+      "SoC Verification"
+    ],
+    "featured": false,
+    "id": "custom-1797528608084-6-jsx5",
+    "source": "custom",
+    "orderIndex": 1797528608086
+  },
+  {
+    "title": "Built-In Self-Test (BIST) Architecture for Fault Detection in Digital Logic and Memory Arrays",
+    "domain": "Simulation",
+    "branch": "VLSI",
+    "type": "Prototype",
+    "price": 11499,
+    "description": "Design-for-Testability (DFT) framework integrating LFSR pattern generation and MISR signature analysis to achieve high stuck-at and transition fault coverage in RTL circuits.",
+    "tags": [
+      "VLSI",
+      "BIST",
+      "DFT",
+      "LFSR",
+      "Fault Simulation"
+    ],
+    "featured": false,
+    "id": "custom-1797528608084-5-0pkx",
+    "source": "custom",
+    "orderIndex": 1797528608085
+  },
+  {
+    "title": "Design and Functional Verification of Asynchronous FIFO Buffer with Clock Domain Crossing (CDC) Control",
+    "domain": "Simulation",
+    "branch": "VLSI",
+    "type": "Prototype",
+    "price": 10499,
+    "description": "Metastability-safe dual-clock FIFO using Gray-code pointers and two-flop synchronizers, thoroughly tested across mismatched clock frequencies using constrained-random testbenches.",
+    "tags": [
+      "VLSI",
+      "Asynchronous FIFO",
+      "CDC",
+      "Gray Code",
+      "SystemVerilog"
+    ],
+    "featured": false,
+    "id": "custom-1797528608084-4-wz0x",
+    "source": "custom",
+    "orderIndex": 1797528608084
+  },
+  {
+    "title": "CMOS Operational Transconductance Amplifier (OTA) and SAR ADC Front-End Simulation in 180nm",
+    "domain": "Simulation",
+    "branch": "VLSI",
+    "type": "Prototype",
+    "price": 9999,
+    "description": "Analog/mixed-signal CMOS front-end integrating a folded-cascode OTA and 10-bit charge-redistribution SAR ADC simulated for ENOB, SNR, gain-bandwidth, and power efficiency.",
+    "tags": [
+      "VLSI",
+      "Analog CMOS",
+      "SAR ADC",
+      "OTA",
+      "SPICE Simulation"
+    ],
+    "featured": false,
+    "id": "custom-1797528608084-3-1hrl",
+    "source": "custom",
+    "orderIndex": 1797528608083
+  },
+  {
+    "title": "Design and Simulation of High-Speed Booth-Wallace Tree Multiplier for DSP Applications",
+    "domain": "Simulation",
+    "branch": "VLSI",
+    "type": "Prototype",
+    "price": 9499,
+    "description": "Radix-4 Modified Booth encoding paired with Wallace tree partial-product reduction and Carry-Select Adder final stage, benchmarked for critical-path delay and power-delay product.",
+    "tags": [
+      "VLSI",
+      "Wallace Tree",
+      "Booth Multiplier",
+      "DSP",
+      "Verilog"
+    ],
+    "featured": false,
+    "id": "custom-1797528608084-2-rc3a",
+    "source": "custom",
+    "orderIndex": 1797528608082
+  },
+  {
+    "title": "Reversible Logic-Based Low-Power ALU Design and Quantum Cost Simulation",
+    "domain": "Simulation",
+    "branch": "VLSI",
+    "type": "Prototype",
+    "price": 8999,
+    "description": "Ultra-low-dissipation Arithmetic Logic Unit built using Toffoli, Fredkin, and Peres reversible gates, simulated to evaluate garbage outputs, quantum cost, and dynamic power savings.",
+    "tags": [
+      "VLSI",
+      "Reversible Logic",
+      "ALU",
+      "Low Power",
+      "Simulation"
+    ],
+    "featured": false,
+    "id": "custom-1797528608084-1-rqzg",
+    "source": "custom",
+    "orderIndex": 1797528608081
+  },
+  {
+    "title": "Approximate Adder and Vedic Multiplier Architecture for Low-Power Image Processing Simulation",
+    "domain": "Simulation",
+    "branch": "VLSI",
+    "type": "Prototype",
+    "price": 8499,
+    "description": "Energy-efficient Urdhva Tiryagbhyam Vedic multiplier combined with error-tolerant approximate adders, evaluated via RTL power simulation and PSNR image quality benchmarks.",
+    "tags": [
+      "VLSI",
+      "Approximate Computing",
+      "Vedic Multiplier",
+      "Image Processing",
+      "Verilog"
+    ],
+    "featured": false,
+    "id": "custom-1797528608084-0-adp1",
+    "source": "custom",
+    "orderIndex": 1797528608080
+  },
+  {
     "title": "AI IoT Hydroponics Smart Farming System [Verified Updated]",
     "domain": "IoT",
     "branch": "ECE",

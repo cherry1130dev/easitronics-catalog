@@ -45,7 +45,7 @@ const EDIT_PRICE_OPTIONS = [
   { id: 'above-25k', label: '₹25,000 & Above', min: 25000, max: 1000000 },
 ];
 
-const BRANCH_OPTIONS = ['ECE', 'CSE', 'EEE', 'Mechanical', 'Civil', 'Medical', 'Other'];
+const BRANCH_OPTIONS = ['ECE', 'CSE', 'EEE', 'Mechanical', 'Civil', 'Medical', 'VLSI', 'Other'];
 const DOMAIN_OPTIONS = ['IoT', 'Embedded', 'Robotics', 'Machine Learning', 'Simulation', 'Large AI', 'Other'];
 
 const CATALOG_APPS_SCRIPT_CODE = `// Google Apps Script for EasiCart Project Catalog Auto-Update

@@ -13,7 +13,8 @@ export type BranchType =
   | 'EEE' 
   | 'Mechanical' 
   | 'Medical' 
-  | 'Civil'
+  | 'Civil' 
+  | 'VLSI'
   | string;
 
 export type ProjectKind = 'Product' | 'Prototype';

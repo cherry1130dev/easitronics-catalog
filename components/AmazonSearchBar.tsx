@@ -18,7 +18,7 @@ export default function AmazonSearchBar({
   scope,
   onSearchChange,
   onScopeChange,
-  branches = ['ECE', 'CSE', 'EEE', 'Mechanical', 'Civil', 'Medical'],
+  branches = ['ECE', 'CSE', 'EEE', 'Mechanical', 'Civil', 'Medical', 'VLSI'],
   domains = ['IoT', 'Embedded', 'Robotics', 'Machine Learning', 'Simulation', 'Large AI'],
   placeholder = 'Search engineering project titles, keywords, domains...',
 }: AmazonSearchBarProps) {

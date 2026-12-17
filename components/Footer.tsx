@@ -128,6 +128,7 @@ export default function Footer() {
               <span className="text-slate-300">• Robotics & Control</span>
               <span className="text-slate-300">• Civil & Medical</span>
               <span className="text-slate-300">• Simulation / AI</span>
+              <span className="text-slate-300">• VLSI Branch</span>
             </div>
           </div>
 

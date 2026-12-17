@@ -13,7 +13,7 @@ interface FilterPanelProps {
   typeCounts?: Record<string, number>;
 }
 
-const ALL_BRANCHES = ['ECE', 'CSE', 'EEE', 'Mechanical', 'Civil', 'Medical'];
+const ALL_BRANCHES = ['ECE', 'CSE', 'EEE', 'Mechanical', 'Civil', 'Medical', 'VLSI'];
 const ALL_DOMAINS = ['IoT', 'Embedded', 'Robotics', 'Machine Learning', 'Simulation', 'Large AI'];
 
 const PRICE_BRACKETS = [
